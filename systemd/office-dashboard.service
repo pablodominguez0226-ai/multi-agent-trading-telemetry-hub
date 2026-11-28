@@ -1,0 +1,20 @@
+[Unit]
+Description=Multi-Agent Algorithmic Trading Floor & Unified Telemetry Hub
+After=network-online.target synth-hunter.service gold-bot.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tradinghub
+Group=tradinghub
+WorkingDirectory=/opt/multi-agent-trading-telemetry-hub
+EnvironmentFile=/opt/multi-agent-trading-telemetry-hub/.env
+Environment="PYTHONUNBUFFERED=1"
+ExecStart=/usr/bin/python3 /opt/multi-agent-trading-telemetry-hub/server.py
+Restart=always
+RestartSec=3
+StandardOutput=append:/opt/multi-agent-trading-telemetry-hub/logs/trading-hub.log
+StandardError=append:/opt/multi-agent-trading-telemetry-hub/logs/trading-hub.log
+
+[Install]
+WantedBy=multi-user.target

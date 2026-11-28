@@ -1,0 +1,47 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+dist-ssr/
+
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# Databases & SQLite WAL artifacts
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite*
+
+# Python cache & virtualenvs
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Logs & OS artifacts
+logs/
+*.log
+.DS_Store
+Thumbs.db
+
+# Browser automation, Playwright & generated media
+pw_*
+media_assets/*.png
+
+# Session, auth & credential files
+*.session
+*.session-journal
+*.key
+*.pem
+.git-credentials
+credentials*.json
+*secret*.json
+cookies*.json
+storage_state*.json
+auth*.json
