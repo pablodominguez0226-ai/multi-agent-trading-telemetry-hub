@@ -42,7 +42,7 @@ export interface ChatFeedItem {
   tag: string;
 }
 
-export type DrawerMode = 'none' | 'summary' | 'orders' | 'chat' | 'logs';
+export type DrawerMode = 'none' | 'summary' | 'orders' | 'chat' | 'logs' | 'orchestrator';
 
 interface VirtualOfficeCanvasProps {
   snapshot: HubSnapshot | null;
@@ -53,6 +53,7 @@ interface VirtualOfficeCanvasProps {
   onSelectAgent: (botId: BotId, agentId: string | null) => void;
   onOpenLogsForBot: (botId: BotId) => void;
   onOpenMt5Queue: () => void;
+  onOpenOrchestrator: () => void;
   onEmitChat: (entry: ChatFeedItem) => void;
 }
 
@@ -127,6 +128,7 @@ export function VirtualOfficeCanvas({
   onSelectAgent,
   onOpenLogsForBot,
   onOpenMt5Queue,
+  onOpenOrchestrator,
   onEmitChat,
 }: VirtualOfficeCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -141,6 +143,7 @@ export function VirtualOfficeCanvas({
   const onSelectAgentRef = useRef(onSelectAgent);
   const onOpenLogsRef = useRef(onOpenLogsForBot);
   const onOpenMt5Ref = useRef(onOpenMt5Queue);
+  const onOpenOrchestratorRef = useRef(onOpenOrchestrator);
   const onEmitChatRef = useRef(onEmitChat);
 
   snapshotRef.current = snapshot;
@@ -152,6 +155,7 @@ export function VirtualOfficeCanvas({
   onSelectAgentRef.current = onSelectAgent;
   onOpenLogsRef.current = onOpenLogsForBot;
   onOpenMt5Ref.current = onOpenMt5Queue;
+  onOpenOrchestratorRef.current = onOpenOrchestrator;
   onEmitChatRef.current = onEmitChat;
 
   const [tooltip, setTooltip] = useState<{
@@ -950,7 +954,12 @@ export function VirtualOfficeCanvas({
         onOpenLogsRef.current(obj.botId);
         return;
       }
-      if (obj.kind === 'hdmi1' || obj.kind === 'conference') {
+      if (obj.kind === 'hdmi1') {
+        setPinnedCard(null);
+        onOpenOrchestratorRef.current();
+        return;
+      }
+      if (obj.kind === 'conference') {
         setPinnedCard(null);
         onOpenMt5Ref.current();
         return;

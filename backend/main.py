@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -16,6 +17,8 @@ from backend.collector import collect_hub_snapshot
 from backend.config import FRONTEND_DIST_DIR, HUB_HOST, HUB_PORT, WS_PUSH_INTERVAL_SEC
 from backend.control import router as control_router
 from backend.models import HubSnapshot
+from backend.orchestrator.config import ORCHESTRATOR_SERVICE_NAME
+from backend.orchestrator.routes import orchestrator_engine, router as orchestrator_router
 
 
 class TelemetryHubState:
@@ -63,13 +66,37 @@ class TelemetryHubState:
 hub_state = TelemetryHubState()
 
 
+async def _is_orchestrator_service_active() -> bool:
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "systemctl",
+            "is-active",
+            "--quiet",
+            ORCHESTRATOR_SERVICE_NAME,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        await asyncio.wait_for(proc.communicate(), timeout=1.5)
+        return proc.returncode == 0
+    except Exception:
+        return False
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    embedded_cfg = os.getenv("ORCHESTRATOR_EMBEDDED", "auto").strip().lower()
+    should_run_embedded = embedded_cfg == "true" or (
+        embedded_cfg != "false" and not await _is_orchestrator_service_active()
+    )
+    if should_run_embedded:
+        orchestrator_engine.start(start_telegram=True)
     await hub_state.start()
     try:
         yield
     finally:
         await hub_state.stop()
+        if should_run_embedded:
+            await orchestrator_engine.stop()
 
 
 app = FastAPI(title="Trading Hub 3D", version="2.0.0", lifespan=lifespan)
@@ -82,6 +109,7 @@ app.add_middleware(
 )
 
 app.include_router(control_router)
+app.include_router(orchestrator_router)
 
 
 @app.get("/api/health")

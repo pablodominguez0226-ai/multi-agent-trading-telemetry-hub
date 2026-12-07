@@ -1,8 +1,9 @@
-import { Activity, Layers, MessageSquare, Terminal, X } from 'lucide-react';
+import { Activity, Layers, MessageSquare, Shield, Terminal, X } from 'lucide-react';
 import { useCallback, useState } from 'react';
 import { BotInspector } from './components/BotInspector';
 import { ChatFeed } from './components/ChatFeed';
 import { LogConsole } from './components/LogConsole';
+import { OrchestratorPanel } from './components/OrchestratorPanel';
 import { OrdersTable } from './components/OrdersTable';
 import { TopBar } from './components/TopBar';
 import { useTelemetry } from './hooks/useTelemetry';
@@ -14,7 +15,7 @@ import {
 import type { BotId } from './types';
 
 export default function App() {
-  const { snapshot, wsStatus, apiToken, setApiToken, sendControlAction } = useTelemetry();
+  const { snapshot, wsStatus, apiToken, setApiToken, sendControlAction, sendOrchestratorCommand } = useTelemetry();
   const [selectedBot, setSelectedBot] = useState<BotId | 'all'>('all');
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
   const [activeDrawer, setActiveDrawer] = useState<DrawerMode>('none');
@@ -52,11 +53,18 @@ export default function App() {
     setActiveDrawer('orders');
   }, []);
 
+  const handleOpenOrchestrator = useCallback(() => {
+    setSelectedBot('all');
+    setSelectedAgentId(null);
+    setActiveDrawer('orchestrator');
+  }, []);
+
   const toggleDrawer = (mode: Exclude<DrawerMode, 'none'>) => {
     setActiveDrawer((prev) => (prev === mode ? 'none' : mode));
   };
 
   const pendingQueue = snapshot?.consolidated?.pending_mt5_orders ?? 0;
+  const anomalyCount = snapshot?.orchestrator?.active_anomalies?.length ?? 0;
 
   return (
     <div className="relative w-screen h-[100dvh] overflow-hidden bg-[#0b0e14] select-none">
@@ -71,6 +79,7 @@ export default function App() {
           onSelectAgent={handleSelectAgent}
           onOpenLogsForBot={handleOpenLogsForBot}
           onOpenMt5Queue={handleOpenMt5Queue}
+          onOpenOrchestrator={handleOpenOrchestrator}
           onEmitChat={handleEmitChat}
         />
       </div>
@@ -110,24 +119,26 @@ export default function App() {
                 </div>
               </div>
             ) : (
-              <section className="pointer-events-auto w-full h-full md:h-64 md:w-[580px] md:self-end md:mr-auto bg-[#12151b]/96 border-t md:border border-slate-700/90 rounded-t-2xl md:rounded-lg backdrop-blur-md shadow-2xl flex flex-col overflow-hidden">
+              <section className="pointer-events-auto w-full h-full md:h-80 md:w-[640px] md:self-end md:mr-auto bg-[#12151b]/96 border-t md:border border-slate-700/90 rounded-t-2xl md:rounded-lg backdrop-blur-md shadow-2xl flex flex-col overflow-hidden">
                 <div className="md:hidden flex justify-center pt-1.5 pb-1 bg-[#181b20] shrink-0">
                   <div className="w-10 h-1 rounded-full bg-slate-600" />
                 </div>
                 <div className="flex items-center justify-between border-b border-slate-800 bg-[#181b20]/95 px-3 py-1.5 shrink-0">
-                  <div className="flex items-center gap-1">
-                    {(['orders', 'chat', 'logs'] as const).map((tab) => (
+                  <div className="flex items-center gap-1 overflow-x-auto">
+                    {(['orchestrator', 'orders', 'chat', 'logs'] as const).map((tab) => (
                       <button
                         key={tab}
                         type="button"
                         onClick={() => setActiveDrawer(tab)}
-                        className={`px-2.5 py-1 rounded text-[11px] font-mono transition ${
+                        className={`shrink-0 px-2.5 py-1 rounded text-[11px] font-mono transition ${
                           activeDrawer === tab
                             ? 'bg-[#12151b] text-white border border-slate-700 font-semibold'
                             : 'text-slate-400 hover:text-slate-200'
                         }`}
                       >
-                        {tab === 'orders'
+                        {tab === 'orchestrator'
+                          ? `Orquestador${anomalyCount > 0 ? ` (${anomalyCount})` : ''}`
+                          : tab === 'orders'
                           ? 'Cola MT5'
                           : tab === 'chat'
                           ? `Chat (${chatItems.length})`
@@ -146,7 +157,9 @@ export default function App() {
                 </div>
 
                 <div className="flex-1 min-h-0">
-                  {activeDrawer === 'orders' ? (
+                  {activeDrawer === 'orchestrator' ? (
+                    <OrchestratorPanel snapshot={snapshot} onCommand={sendOrchestratorCommand} />
+                  ) : activeDrawer === 'orders' ? (
                     <OrdersTable snapshot={snapshot} selectedBot={selectedBot} />
                   ) : activeDrawer === 'chat' ? (
                     <ChatFeed items={chatItems} selectedBot={selectedBot} />
@@ -159,9 +172,27 @@ export default function App() {
           </div>
         )}
 
-        {/* Minimalist Bottom Dock of 4 Floating Pills */}
+        {/* Minimalist Bottom Dock of Floating Pills */}
         <div className="pointer-events-none flex justify-center pb-2.5 px-2">
-          <nav className="pointer-events-auto flex items-center gap-1 sm:gap-1.5 bg-[#12151b]/90 border border-slate-800/95 rounded-full px-2 py-1 backdrop-blur-md shadow-xl font-mono text-[11px]">
+          <nav className="pointer-events-auto flex items-center gap-1 sm:gap-1.5 bg-[#12151b]/90 border border-slate-800/95 rounded-full px-2 py-1 backdrop-blur-md shadow-xl font-mono text-[11px] overflow-x-auto max-w-full">
+            <button
+              type="button"
+              onClick={() => toggleDrawer('orchestrator')}
+              className={`shrink-0 flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-full transition ${
+                activeDrawer === 'orchestrator'
+                  ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40 font-semibold'
+                  : 'text-slate-300 hover:text-white hover:bg-slate-800/70'
+              }`}
+            >
+              <Shield className="w-3.5 h-3.5 text-rose-400" />
+              <span>Orquestador</span>
+              {anomalyCount > 0 && (
+                <span className="px-1.5 py-0.2 rounded-full bg-rose-500/30 text-rose-200 text-[9px]">
+                  {anomalyCount}
+                </span>
+              )}
+            </button>
+
             <button
               type="button"
               onClick={() => toggleDrawer('orders')}

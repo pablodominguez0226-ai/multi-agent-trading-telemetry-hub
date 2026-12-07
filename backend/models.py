@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -109,6 +109,7 @@ class HubSnapshot(BaseModel):
     bots: dict[str, BotSnapshot]
     all_orders: list[Mt5QueueOrder] = Field(default_factory=list)
     all_logs: list[LogEntry] = Field(default_factory=list)
+    orchestrator: dict[str, Any] | None = None
 
 
 class ControlResponse(BaseModel):

@@ -1,0 +1,20 @@
+[Unit]
+Description=Trading Control Plane Master Orchestrator Daemon
+After=network-online.target gold-bot.service btc-trading.service synth-hunter.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pablo
+Group=pablo
+WorkingDirectory=/home/pablo/apps/trading-hub-3d
+EnvironmentFile=/home/pablo/apps/trading-hub-3d/.env
+Environment="PYTHONUNBUFFERED=1"
+ExecStart=/home/pablo/apps/trading-hub-3d/.venv/bin/python -m backend.orchestrator.runner
+Restart=always
+RestartSec=3
+StandardOutput=append:/home/pablo/apps/trading-hub-3d/logs/trading-orchestrator.log
+StandardError=append:/home/pablo/apps/trading-hub-3d/logs/trading-orchestrator.log
+
+[Install]
+WantedBy=multi-user.target

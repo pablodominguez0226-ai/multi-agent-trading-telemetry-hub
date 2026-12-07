@@ -524,32 +524,39 @@ export function drawBridgeRoomDetails(
 ) {
   const { x: sx, y: sy, w: sw, h: sh } = BRIDGE_HDMI_SCREEN;
   const consolidated = snapshot?.consolidated;
+  const orch = snapshot?.orchestrator;
+  const cp = orch?.control_plane;
+  const risk = orch?.aggregated_risk;
+  const anomalies = orch?.active_anomalies ?? [];
   const pendingQueue = consolidated?.pending_mt5_orders ?? 0;
   const activeBots = consolidated?.active_bots ?? 0;
 
-  // Determine recent errors across bots
-  const recentErrors = snapshot
-    ? Object.values(snapshot.bots).reduce(
-        (sum, b) => sum + (b.mt5_queue.recent_retcode_errors ?? 0),
-        0
-      )
-    : 0;
+  const masterState = cp?.global_state ?? 'RUNNING';
+  const masterColor =
+    masterState === 'RUNNING'
+      ? PALETTE.accentGreen
+      : masterState === 'PAUSED' || masterState === 'SAFE_MODE'
+      ? PALETTE.accentAmber
+      : PALETTE.accentRed;
+
+  const critAnomCount = anomalies.filter((a) => a.severity === 'CRITICAL').length;
+  const anomCount = anomalies.length;
+  const anomColor =
+    critAnomCount > 0
+      ? PALETTE.accentRed
+      : anomCount > 0
+      ? PALETTE.accentAmber
+      : PALETTE.accentGreen;
 
   const bridgeStatus = consolidated?.bridge_status ?? 'offline';
-  const isHealthy =
-    bridgeStatus === 'online' ||
-    (pendingQueue === 0 && recentErrors === 0 && activeBots > 0);
-
-  const statusLabel = isHealthy
-    ? 'HEALTHY'
-    : bridgeStatus === 'degraded'
-    ? 'DEGRADED'
-    : 'OFFLINE';
-  const statusColor = isHealthy
-    ? PALETTE.accentGreen
-    : bridgeStatus === 'degraded'
-    ? PALETTE.accentAmber
-    : PALETTE.accentRed;
+  const statusColor =
+    masterState !== 'RUNNING'
+      ? masterColor
+      : bridgeStatus === 'online'
+      ? PALETTE.accentGreen
+      : bridgeStatus === 'degraded'
+      ? PALETTE.accentAmber
+      : PALETTE.accentRed;
 
   const activeLimits = snapshot
     ? Object.values(snapshot.bots).reduce(
@@ -584,26 +591,39 @@ export function drawBridgeRoomDetails(
     ctx.fillRect(sx + 4, ly, sw - 8, 1);
   }
 
-  drawRoundedPanel(ctx, sx + 8, sy + 7, 46, 15, 3, PALETTE.furnitureMid, PALETTE.accentBlue, 1);
+  drawRoundedPanel(ctx, sx + 8, sy + 6, 42, 15, 3, PALETTE.furnitureMid, PALETTE.accentBlue, 1);
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.font = 'bold 8.5px "JetBrains Mono", monospace';
+  ctx.font = 'bold 8px "JetBrains Mono", monospace';
   ctx.fillStyle = '#93c5fd';
-  ctx.fillText('HDMI1', sx + 31, sy + 14.5);
+  ctx.fillText('HDMI1', sx + 29, sy + 13.5);
 
   ctx.textAlign = 'left';
-  ctx.font = 'bold 11.5px "JetBrains Mono", monospace';
+  ctx.font = 'bold 10px "JetBrains Mono", monospace';
   ctx.fillStyle = PALETTE.textPrimary;
-  ctx.fillText('MT5 BRIDGE TERMINAL', sx + 62, sy + 15);
+  ctx.fillText('CONTROL PLANE · MT5', sx + 56, sy + 14);
 
-  drawRoundedPanel(ctx, sx + sw - 102, sy + 6, 94, 18, 4, `${statusColor}24`, statusColor, 1);
-  drawRect(ctx, sx + sw - 95, sy + 12, 5, 5, statusColor);
-  ctx.font = 'bold 9.5px "JetBrains Mono", monospace';
-  ctx.fillStyle = statusColor;
-  ctx.fillText(statusLabel, sx + sw - 85, sy + 15);
+  // Active Anomalies pill
+  const anomBadgeW = 72;
+  const anomX = sx + sw - 178;
+  drawRoundedPanel(ctx, anomX, sy + 5, anomBadgeW, 17, 4, `${anomColor}20`, anomColor, 1);
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 8.5px "JetBrains Mono", monospace';
+  ctx.fillStyle = anomColor;
+  ctx.fillText(`${anomCount} ANOM`, anomX + anomBadgeW / 2, sy + 13.5);
 
-  const cellY = sy + 29;
-  const cellH = 47;
+  // Master Control State Badge (RUNNING / PAUSED / MT5_OFFLINE / KILL_SWITCH)
+  const badgeW = 94;
+  const badgeX = sx + sw - badgeW - 7;
+  drawRoundedPanel(ctx, badgeX, sy + 5, badgeW, 17, 4, `${masterColor}24`, masterColor, 1);
+  drawRect(ctx, badgeX + 6, sy + 11, 5, 5, masterColor);
+  ctx.textAlign = 'left';
+  ctx.font = 'bold 8.5px "JetBrains Mono", monospace';
+  ctx.fillStyle = masterColor;
+  ctx.fillText(masterState, badgeX + 15, sy + 13.5);
+
+  const cellY = sy + 27;
+  const cellH = 40;
   const cellW = 88;
   const cells = [
     { label: 'LIMIT ACTIVAS', value: `${activeLimits}`, color: PALETTE.accentGreen },
@@ -616,13 +636,46 @@ export function drawBridgeRoomDetails(
     const cx = sx + 10 + idx * (cellW + 9);
     drawRoundedPanel(ctx, cx, cellY, cellW, cellH, 4, PALETTE.furnitureDark, PALETTE.wallBase, 1);
     ctx.textAlign = 'left';
-    ctx.font = '600 7.5px "JetBrains Mono", monospace';
+    ctx.font = '600 7px "JetBrains Mono", monospace';
     ctx.fillStyle = PALETTE.textMuted;
-    ctx.fillText(c.label, cx + 7, cellY + 13);
-    ctx.font = 'bold 14px "JetBrains Mono", monospace';
+    ctx.fillText(c.label, cx + 6, cellY + 11);
+    ctx.font = 'bold 13px "JetBrains Mono", monospace';
     ctx.fillStyle = c.color;
-    ctx.fillText(c.value, cx + 7, cellY + 32);
+    ctx.fillText(c.value, cx + 6, cellY + 27);
   });
+
+  // Aggregated Daily Risk Bar (Daily PnL / Max DD)
+  const barY = sy + 72;
+  const barW = sw - 20;
+  drawRoundedPanel(ctx, sx + 10, barY, barW, 25, 4, '#111622', PALETTE.wallBase, 1);
+  const dailyTotal = risk?.total_daily_pnl_usd ?? consolidated?.daily_pnl_usd ?? 0;
+  const dailyDd = risk?.daily_drawdown_usd ?? Math.max(0, -dailyTotal);
+  const maxDd = risk?.max_daily_dd_usd ?? 150;
+  const utilPct = Math.min(100, Math.max(0, risk?.dd_utilization_pct ?? (maxDd > 0 ? (dailyDd / maxDd) * 100 : 0)));
+  const riskColor =
+    utilPct >= 80 ? PALETTE.accentRed : utilPct >= 45 ? PALETTE.accentAmber : PALETTE.accentGreen;
+
+  ctx.textAlign = 'left';
+  ctx.font = 'bold 8px "JetBrains Mono", monospace';
+  ctx.fillStyle = PALETTE.textMuted;
+  ctx.fillText('RIESGO DIARIO', sx + 17, barY + 9);
+
+  ctx.textAlign = 'right';
+  ctx.fillStyle = dailyTotal >= 0 ? PALETTE.accentGreen : riskColor;
+  const pnlSign = dailyTotal >= 0 ? '+' : '';
+  ctx.fillText(
+    `${pnlSign}$${dailyTotal.toFixed(2)}  |  DD $${dailyDd.toFixed(1)} / $${maxDd.toFixed(0)} (${utilPct.toFixed(0)}%)`,
+    sx + barW + 3,
+    barY + 9
+  );
+
+  // Progress bar track & fill
+  const trackX = sx + 17;
+  const trackY = barY + 16;
+  const trackW = barW - 14;
+  drawRect(ctx, trackX, trackY, trackW, 5, '#1e293b');
+  const fillW = Math.max(2, Math.round((trackW * utilPct) / 100));
+  drawRect(ctx, trackX, trackY, utilPct > 0 ? fillW : 2, 5, riskColor);
 
   // 4 Corner Plants
   drawPlant(ctx, 408, 344);
@@ -889,12 +942,15 @@ export function getObjectTooltipLines(
   const bots = snapshot?.bots;
   if (obj.botId === 'bridge') {
     const c = snapshot?.consolidated;
+    const orch = snapshot?.orchestrator;
+    const st = orch?.control_plane?.global_state ?? 'RUNNING';
+    const anomCnt = orch?.active_anomalies?.length ?? 0;
+    const dd = orch?.aggregated_risk?.daily_drawdown_usd ?? 0;
+    const maxDd = orch?.aggregated_risk?.max_daily_dd_usd ?? 150;
     return {
       title: obj.title,
-      subtitle: `Bridge: ${(c?.bridge_status ?? 'offline').toUpperCase()} · Latencia: ${
-        c?.avg_latency_ms != null ? `${c.avg_latency_ms}ms` : 'LIVE'
-      }`,
-      detail: `Open: ${c?.open_trades ?? 0} · Cola sin proc.: ${c?.pending_mt5_orders ?? 0} · ${obj.hint}`,
+      subtitle: `Estado: ${st} · Anomalías: ${anomCnt} · DD: $${dd.toFixed(1)}/$${maxDd.toFixed(0)}`,
+      detail: `Bridge: ${(c?.bridge_status ?? 'offline').toUpperCase()} · Open: ${c?.open_trades ?? 0} · ${obj.hint}`,
     };
   }
 

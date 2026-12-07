@@ -13,6 +13,7 @@ from backend.models import (
     LogEntry,
     Mt5QueueOrder,
 )
+from backend.orchestrator.routes import get_orchestrator_store
 
 
 async def collect_hub_snapshot() -> HubSnapshot:
@@ -61,6 +62,8 @@ async def collect_hub_snapshot() -> HubSnapshot:
     all_orders.sort(key=lambda o: str(o.created_at), reverse=True)
     all_logs.sort(key=lambda l: str(l.timestamp), reverse=True)
 
+    orchestrator_payload = await asyncio.to_thread(get_orchestrator_store().get_health_payload)
+
     return HubSnapshot(
         timestamp=time.time(),
         consolidated=ConsolidatedMetrics(
@@ -77,4 +80,5 @@ async def collect_hub_snapshot() -> HubSnapshot:
         bots=bots,
         all_orders=all_orders[:60],
         all_logs=all_logs[:100],
+        orchestrator=orchestrator_payload,
     )

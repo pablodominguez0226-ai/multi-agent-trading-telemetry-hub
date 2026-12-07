@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { BotId, ControlAction, ControlResponse, HubSnapshot } from '../types';
+import type {
+  BotId,
+  ControlAction,
+  ControlResponse,
+  HubSnapshot,
+  OrchestratorCommandType,
+} from '../types';
 
 const TOKEN_STORAGE_KEY = 'trading_hub_3d_api_token';
 
@@ -129,6 +135,53 @@ export function useTelemetry() {
     [apiToken]
   );
 
+  const sendOrchestratorCommand = useCallback(
+    async (
+      command: OrchestratorCommandType,
+      opts?: {
+        engine?: string;
+        fingerprint?: string;
+        anomaly_id?: number;
+        reason?: string;
+      }
+    ): Promise<{ ok: boolean; action: string; message: string }> => {
+      const token = apiToken.trim();
+      if (!token) {
+        throw new Error('Configura HUB_API_TOKEN en la barra superior antes de ejecutar comandos.');
+      }
+
+      const res = await fetch('/api/orchestrator/command', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-API-Token': token,
+        },
+        body: JSON.stringify({
+          command,
+          ...(opts ?? {}),
+        }),
+      });
+
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const detail = typeof body?.detail === 'string' ? body.detail : `HTTP ${res.status}`;
+        throw new Error(detail);
+      }
+
+      try {
+        const snapRes = await fetch('/api/snapshot');
+        if (snapRes.ok) {
+          setSnapshot(await snapRes.json());
+        }
+      } catch {
+        // WS will refresh within 1.5s
+      }
+
+      return body as { ok: boolean; action: string; message: string };
+    },
+    [apiToken]
+  );
+
   return {
     snapshot,
     wsStatus,
@@ -136,5 +189,6 @@ export function useTelemetry() {
     setApiToken,
     lastError,
     sendControlAction,
+    sendOrchestratorCommand,
   };
 }

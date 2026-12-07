@@ -1,6 +1,15 @@
 export type BotId = 'oro' | 'btc' | 'deriv';
 export type NodeState = 'healthy' | 'degraded' | 'down';
 export type ControlAction = 'start' | 'stop' | 'restart' | 'killswitch';
+export type GlobalControlState = 'RUNNING' | 'PAUSED' | 'SAFE_MODE' | 'MT5_OFFLINE' | 'KILL_SWITCH';
+export type OrchestratorCommandType =
+  | 'PAUSE_ALL'
+  | 'RESUME_ALL'
+  | 'PAUSE_ENGINE'
+  | 'RESUME_ENGINE'
+  | 'RECONCILE'
+  | 'CIRCUIT_BREAKER'
+  | 'RESOLVE_ANOMALY';
 
 export interface ServiceHealth {
   service_name: string;
@@ -110,12 +119,94 @@ export interface ConsolidatedMetrics {
   bridge_status: 'online' | 'degraded' | 'offline';
 }
 
+export interface ControlPlaneState {
+  id: number;
+  global_state: GlobalControlState;
+  btc_enabled: number;
+  gold_enabled: number;
+  deriv_enabled: number;
+  max_daily_dd_usd: number;
+  max_engine_dd_usd: number;
+  mt5_latency_warn_ms: number;
+  mt5_latency_crit_ms: number;
+  state_reason: string | null;
+  updated_at: string | null;
+}
+
+export interface EngineHeartbeat {
+  engine: 'btc' | 'gold' | 'deriv';
+  pid: number | null;
+  last_heartbeat_ts: number | null;
+  loop_latency_ms: number | null;
+  floating_pnl_usd: number;
+  daily_realized_pnl_usd: number;
+  open_positions: number;
+  pending_orders: number;
+  status: string;
+  meta?: Record<string, unknown>;
+}
+
+export interface AggregatedRisk {
+  daily_realized_pnl_usd: number;
+  floating_pnl_usd: number;
+  total_daily_pnl_usd: number;
+  daily_drawdown_usd: number;
+  max_daily_dd_usd: number;
+  max_engine_dd_usd: number;
+  dd_utilization_pct: number;
+  per_engine: Record<
+    string,
+    {
+      daily_realized_pnl_usd: number;
+      floating_pnl_usd: number;
+      total_daily_pnl_usd: number;
+      drawdown_usd: number;
+    }
+  >;
+}
+
+export interface OrchestratorAnomaly {
+  id: number;
+  fingerprint: string;
+  engine: string;
+  severity: 'INFO' | 'WARN' | 'CRITICAL';
+  code: string;
+  title: string;
+  root_cause: string;
+  suggested_action: string;
+  active: number;
+  occurrences: number;
+  first_seen_at: string;
+  last_seen_at: string;
+}
+
+export interface OrchestratorCommand {
+  id: number;
+  target_engine: string;
+  command: string;
+  payload_json: string | null;
+  status: 'PENDING' | 'ACK' | 'EXECUTED' | 'FAILED';
+  issued_by: string | null;
+  created_at: string;
+  ack_at: string | null;
+  result_msg: string | null;
+}
+
+export interface OrchestratorHealth {
+  control_plane: ControlPlaneState;
+  heartbeats: Record<string, EngineHeartbeat>;
+  aggregated_risk: AggregatedRisk;
+  active_anomalies: OrchestratorAnomaly[];
+  commands: OrchestratorCommand[];
+}
+
 export interface HubSnapshot {
   timestamp: number;
   consolidated: ConsolidatedMetrics;
   bots: Record<BotId, BotSnapshot>;
   all_orders: Mt5QueueOrder[];
   all_logs: LogEntry[];
+  orchestrator?: OrchestratorHealth | null;
 }
 
 export interface ControlResponse {

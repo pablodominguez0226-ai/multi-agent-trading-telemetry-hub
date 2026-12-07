@@ -124,7 +124,7 @@ export const BRIDGE_HDMI_SCREEN: Rect = {
   x: 430,
   y: 340,
   w: 400,
-  h: 84,
+  h: 104,
 };
 
 export const BRIDGE_TABLE_RECT: Rect = {
@@ -256,8 +256,8 @@ export const INTERACTIVE_OBJECTS: InteractiveObject[] = [
     kind: 'hdmi1',
     botId: 'bridge',
     rect: BRIDGE_HDMI_SCREEN,
-    title: 'Pantalla Central HDMI1',
-    hint: 'Toca para abrir Cola MT5 y latencia',
+    title: 'Pantalla Central HDMI1 · Orquestador',
+    hint: 'Toca para abrir Panel Orquestador y Riesgo',
   },
   {
     id: 'bridge_table',
