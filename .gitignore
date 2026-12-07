@@ -1,9 +1,12 @@
 # Dependencies
 node_modules/
+frontend/node_modules/
 
-# Build output
+# Build output & TypeScript incremental cache
 dist/
 dist-ssr/
+frontend/dist/
+*.tsbuildinfo
 
 # Environment variables
 .env
@@ -19,10 +22,14 @@ dist-ssr/
 
 # Python cache & virtualenvs
 __pycache__/
+*.pyc
 *.py[cod]
 *$py.class
 .venv/
 venv/
+
+# Runtime kill-switch flags
+flags/*.killswitch
 
 # Logs & OS artifacts
 logs/

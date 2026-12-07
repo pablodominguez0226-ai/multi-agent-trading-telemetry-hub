@@ -85,6 +85,10 @@ export default function App() {
   );
 
   const activeChatLogs = chatLogsByRoom[activeRoom] || [];
+  const currentAgents = Array.isArray(currentState?.agents) ? currentState.agents : [];
+  const liveSelectedAgent = selectedAgent
+    ? currentAgents.find((a) => a?.id === selectedAgent.id) || selectedAgent
+    : null;
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#07090f]">
@@ -107,7 +111,7 @@ export default function App() {
           <PixelTradingFloor
             activeRoom={activeRoom}
             roomState={currentState}
-            selectedAgentId={selectedAgent?.id || null}
+            selectedAgentId={liveSelectedAgent?.id || null}
             onSelectAgent={setSelectedAgent}
             onEmitChatLog={handleEmitChatLog}
             promoMode={promoMode}
@@ -120,7 +124,7 @@ export default function App() {
           roomState={currentState}
           promoMode={promoMode}
           viewMode={viewMode}
-          selectedAgent={selectedAgent}
+          selectedAgent={liveSelectedAgent}
           onClearAgent={() => setSelectedAgent(null)}
           chatLogs={activeChatLogs}
         />

@@ -1,0 +1,21 @@
+[Unit]
+Description=Trading Hub 3D Command Center (FastAPI + WebSocket + Virtual Office SPA)
+After=network-online.target gold-bot.service btc-trading.service synth-hunter.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Replace <APP_USER> and /path/to/trading-hub-3d with your Linux user and install path
+User=<APP_USER>
+Group=<APP_USER>
+WorkingDirectory=/path/to/trading-hub-3d
+EnvironmentFile=/path/to/trading-hub-3d/.env
+Environment="PYTHONUNBUFFERED=1"
+ExecStart=/path/to/trading-hub-3d/.venv/bin/uvicorn backend.main:app --host 0.0.0.0 --port 8090 --ws-ping-interval 20 --ws-ping-timeout 20
+Restart=always
+RestartSec=3
+StandardOutput=append:/path/to/trading-hub-3d/logs/trading-hub-3d.log
+StandardError=append:/path/to/trading-hub-3d/logs/trading-hub-3d.log
+
+[Install]
+WantedBy=multi-user.target

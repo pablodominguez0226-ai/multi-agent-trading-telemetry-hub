@@ -1,0 +1,12 @@
+# Scoped passwordless systemctl control for trading-hub-3d
+# Replace <APP_USER> with the Linux user running the hub service
+<APP_USER> ALL=(root) NOPASSWD: \
+    /usr/bin/systemctl start gold-bot.service, \
+    /usr/bin/systemctl stop gold-bot.service, \
+    /usr/bin/systemctl restart gold-bot.service, \
+    /usr/bin/systemctl start btc-trading.service, \
+    /usr/bin/systemctl stop btc-trading.service, \
+    /usr/bin/systemctl restart btc-trading.service, \
+    /usr/bin/systemctl start synth-hunter.service, \
+    /usr/bin/systemctl stop synth-hunter.service, \
+    /usr/bin/systemctl restart synth-hunter.service

@@ -1,6 +1,7 @@
 import React, { useEffect, useRef } from "react";
 import { Activity, MessageSquare, Radio, ShieldCheck, UserCheck } from "lucide-react";
 import { formatPnlPct, formatPnlUsd, getPnlColorClass, normalizeUsd } from "../utils/pnl";
+import { DEFAULT_AGENT_APPEARANCE, resolveAgentAppearance } from "../pixel/sprites";
 
 export default function SidePanel({
   roomConfig,
@@ -12,13 +13,23 @@ export default function SidePanel({
   chatLogs,
 }) {
   const m = roomState?.metrics || {};
-  const ops = roomState?.operations || [];
-  const agents = roomState?.agents || [];
+  const ops = Array.isArray(roomState?.operations) ? roomState.operations : [];
+  const agents = Array.isArray(roomState?.agents) ? roomState.agents : [];
   const chatBottomRef = useRef(null);
 
   const isPaused = roomState?.system_status === "PAUSED";
   const isSynthRoom = roomConfig.id === "synth";
-  const shieldAgent = agents.find((a) => a.status === "shield_active");
+  const shieldAgent = agents.find((a) => a?.status === "shield_active");
+  const selectedAgentIndex = selectedAgent
+    ? Math.max(0, agents.findIndex((a) => a?.id === selectedAgent?.id))
+    : 0;
+  const selectedAppearance = selectedAgent
+    ? resolveAgentAppearance(selectedAgent, selectedAgentIndex)
+    : DEFAULT_AGENT_APPEARANCE;
+  const selectedAccent =
+    selectedAgent?.accent ||
+    selectedAppearance?.tie?.main ||
+    DEFAULT_AGENT_APPEARANCE.tie.main;
   const netPnl = normalizeUsd(m.net_pnl_usd);
   const realPnl = normalizeUsd(m.realized_pnl_usd);
   const flotPnl = normalizeUsd(m.floating_pnl_usd);
@@ -142,12 +153,12 @@ export default function SidePanel({
       {selectedAgent && (
         <div
           className="pixel-border border-2 bg-slate-950/95 p-3"
-          style={{ borderColor: selectedAgent.accent || "#38bdf8" }}
+          style={{ borderColor: selectedAccent }}
         >
           <div className="flex items-center justify-between border-b border-slate-800 pb-1.5">
             <span className="flex items-center gap-1.5 font-bold text-cyan-300">
-              <UserCheck className="h-3.5 w-3.5" style={{ color: selectedAgent.accent || "#38bdf8" }} />
-              {selectedAgent.name}
+              <UserCheck className="h-3.5 w-3.5" style={{ color: selectedAccent }} />
+              {selectedAgent?.name || "Analista"}
             </span>
             <button
               onClick={onClearAgent}

@@ -12,10 +12,11 @@ import {
   drawWarRoomTable,
 } from "../pixel/environment";
 import {
+  DEFAULT_AGENT_APPEARANCE,
   FacingDir,
   SpriteState,
-  getAgentAppearance,
   getAgentSpriteCanvas,
+  resolveAgentAppearance,
 } from "../pixel/sprites";
 
 export interface ChatLogEntry {
@@ -65,6 +66,7 @@ interface SimAgent {
   y: number;
   targetX: number;
   targetY: number;
+  waypoints: Array<{ x: number; y: number }>;
   facing: FacingDir;
   phase: MovePhase;
   spriteState: SpriteState;
@@ -88,6 +90,7 @@ interface BubbleRect {
   h: number;
   tailX: number;
   tailY: number;
+  tailDir: "down" | "left" | "right";
   text: string;
   speakerName: string;
   borderColor: string;
@@ -101,6 +104,39 @@ const WAR_ROOM_SLOTS: Array<{ x: number; y: number; facing: FacingDir }> = [
   { x: 528, y: 584, facing: "right" },
   { x: 912, y: 584, facing: "left" },
 ];
+
+// War Room table avoidance bounds (table occupies x: 594..846, y: 516..612)
+const TABLE_AVOID = { minX: 572, maxX: 868, minY: 492, maxY: 636 };
+
+function buildPathAroundTable(
+  fromX: number,
+  fromY: number,
+  toX: number,
+  toY: number
+): Array<{ x: number; y: number }> {
+  const crossesX =
+    (fromX < TABLE_AVOID.minX && toX > TABLE_AVOID.maxX) ||
+    (fromX > TABLE_AVOID.maxX && toX < TABLE_AVOID.minX) ||
+    (Math.max(fromX, toX) > TABLE_AVOID.minX &&
+      Math.min(fromX, toX) < TABLE_AVOID.maxX &&
+      Math.max(fromY, toY) > TABLE_AVOID.minY &&
+      Math.min(fromY, toY) < TABLE_AVOID.maxY);
+
+  if (!crossesX) {
+    return [{ x: toX, y: toY }];
+  }
+
+  // Pick detour corridor above or below the table, whichever is shorter
+  const aboveDist = Math.abs(fromY - TABLE_AVOID.minY) + Math.abs(toY - TABLE_AVOID.minY);
+  const belowDist = Math.abs(fromY - TABLE_AVOID.maxY) + Math.abs(toY - TABLE_AVOID.maxY);
+  const passY = aboveDist <= belowDist ? TABLE_AVOID.minY : TABLE_AVOID.maxY;
+
+  return [
+    { x: fromX, y: passY },
+    { x: toX, y: passY },
+    { x: toX, y: toY },
+  ];
+}
 
 function getDeskCoords(index: number, total: number): { x: number; y: number } {
   if (total <= 4) {
@@ -186,6 +222,7 @@ export default function PixelTradingFloor({
     lastPrice: number;
     meeting: ActiveMeeting | null;
     nextAutoMeetingAt: number;
+    hasInitializedTelemetry: boolean;
     prevOpIds: Set<number>;
     prevPendingCount: number;
     prevClosedTrades: number;
@@ -201,6 +238,7 @@ export default function PixelTradingFloor({
     lastPrice: Number(roomState?.price || 0),
     meeting: null,
     nextAutoMeetingAt: performance.now() + 3500,
+    hasInitializedTelemetry: false,
     prevOpIds: new Set(),
     prevPendingCount: 0,
     prevClosedTrades: 0,
@@ -217,6 +255,7 @@ export default function PixelTradingFloor({
     sim.roomId = activeRoom;
     sim.agents = [];
     sim.meeting = null;
+    sim.hasInitializedTelemetry = false;
     sim.prevOpIds = new Set();
     sim.prevPendingCount = 0;
     sim.prevClosedTrades = 0;
@@ -234,11 +273,11 @@ export default function PixelTradingFloor({
     const state = roomState;
     if (!state) return;
 
-    const rawAgents: AgentTelemetry[] = Array.isArray(state.agents)
-      ? state.agents
-      : [];
+    const rawAgents: AgentTelemetry[] = (
+      Array.isArray(state?.agents) ? state.agents : []
+    ).filter((ag): ag is AgentTelemetry => Boolean(ag && typeof ag === "object"));
     const total = rawAgents.length;
-    const isSystemPaused = state.system_status === "PAUSED";
+    const isSystemPaused = state?.system_status === "PAUSED";
     const now = performance.now();
 
     // Update candles on live price change
@@ -264,12 +303,15 @@ export default function PixelTradingFloor({
     // Reconcile SimAgent list
     const existingMap = new Map(sim.agents.map((a) => [a.id, a]));
     const nextAgents: SimAgent[] = rawAgents.map((ag, idx) => {
+      const safeId = String(ag?.id || ag?.name || `agent-${idx}`);
+      const safeName = String(ag?.name || safeId);
+      const normalizedAg: AgentTelemetry = { ...ag, id: safeId, name: safeName };
       const desk = getDeskCoords(idx, total);
-      const prev = existingMap.get(ag.id);
-      const isShield = ag.status === "shield_active";
+      const prev = existingMap.get(safeId);
+      const isShield = normalizedAg?.status === "shield_active";
       if (prev) {
         prev.index = idx;
-        prev.data = ag;
+        prev.data = normalizedAg;
         prev.deskX = desk.x;
         prev.deskY = desk.y;
         if (isShield) {
@@ -278,18 +320,19 @@ export default function PixelTradingFloor({
         return prev;
       }
       return {
-        id: ag.id,
+        id: safeId,
         index: idx,
-        data: ag,
+        data: normalizedAg,
         deskX: desk.x,
         deskY: desk.y,
         x: desk.x,
         y: desk.y,
         targetX: desk.x,
         targetY: desk.y,
+        waypoints: [],
         facing: desk.x < CANVAS_W / 2 ? "right" : "left",
         phase: "AT_DESK",
-        spriteState: isSystemPaused || ag.status === "paused" ? "paused" : "typing",
+        spriteState: isSystemPaused || normalizedAg?.status === "paused" ? "paused" : "typing",
         meetingSlot: null,
         celebrateUntil: isShield ? now + 6000 : 0,
       };
@@ -297,22 +340,24 @@ export default function PixelTradingFloor({
     sim.agents = nextAgents;
 
     // Emit live telemetry thought changes to Bitácora de Sala
-    for (const ag of rawAgents) {
-      const thought = String(ag.thought || "").trim();
-      const prevThought = sim.prevThoughts.get(ag.id);
+    for (let idx = 0; idx < nextAgents.length; idx++) {
+      const simAg = nextAgents[idx];
+      const ag = simAg.data;
+      const thought = String(ag?.thought || "").trim();
+      const prevThought = sim.prevThoughts.get(simAg.id);
       if (thought && thought !== prevThought) {
-        sim.prevThoughts.set(ag.id, thought);
-        const idx = nextAgents.findIndex((x) => x.id === ag.id);
-        const app = getAgentAppearance(ag.id, Math.max(0, idx));
+        sim.prevThoughts.set(simAg.id, thought);
+        const app = resolveAgentAppearance(ag, idx);
+        const tieMain = app?.tie?.main || DEFAULT_AGENT_APPEARANCE.tie.main;
         onLogRef.current({
-          id: `${ag.id}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          id: `${simAg.id}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
           time: formatNowTime(),
-          agentId: ag.id,
-          agentName: ag.name,
-          accent: ag.accent || app.tie.main,
-          tieColor: app.tie.main,
+          agentId: simAg.id,
+          agentName: ag?.name || simAg.id,
+          accent: ag?.accent || tieMain,
+          tieColor: tieMain,
           text: thought,
-          tag: ag.status === "shield_active" ? "SHIELD" : "TELEMETRIA",
+          tag: ag?.status === "shield_active" ? "SHIELD" : "TELEMETRIA",
         });
       }
     }
@@ -328,7 +373,7 @@ export default function PixelTradingFloor({
 
     let eventTrigger: { tag: string; aMsg: string; bMsg: string } | null = null;
 
-    if (sim.prevOpIds.size > 0) {
+    if (sim.hasInitializedTelemetry) {
       for (const op of ops) {
         if (!sim.prevOpIds.has(Number(op.id))) {
           eventTrigger = {
@@ -339,41 +384,42 @@ export default function PixelTradingFloor({
           break;
         }
       }
-    }
 
-    if (!eventTrigger && !sim.prevShieldActive && shieldNow) {
-      eventTrigger = {
-        tag: "PROFIT-LOCK",
-        aMsg: "Profit-Lock activo! SL blindado",
-        bMsg: "Riesgo cubierto >45% hacia TP",
-      };
-      for (const ag of sim.agents) {
-        ag.celebrateUntil = now + 7500;
-      }
-    }
-
-    if (!eventTrigger && sim.prevClosedTrades > 0 && closedTrades > sim.prevClosedTrades) {
-      const won = Number(state.metrics?.net_pnl_usd || 0) >= 0;
-      eventTrigger = {
-        tag: won ? "TRADE WON" : "CIERRE",
-        aMsg: won ? "Operacion WON! +PnL en sala" : "Cierre ejecutado, revisando R:R",
-        bMsg: `WR ${Number(state.metrics?.win_rate_pct ?? state.metrics?.win_rate ?? 0).toFixed(1)}% actualizado`,
-      };
-      if (won) {
+      if (!eventTrigger && !sim.prevShieldActive && shieldNow) {
+        eventTrigger = {
+          tag: "PROFIT-LOCK",
+          aMsg: "Profit-Lock activo! SL blindado",
+          bMsg: "Riesgo cubierto >45% hacia TP",
+        };
         for (const ag of sim.agents) {
-          ag.celebrateUntil = now + 6500;
+          ag.celebrateUntil = now + 7500;
         }
       }
+
+      if (!eventTrigger && closedTrades > sim.prevClosedTrades) {
+        const won = Number(state.metrics?.net_pnl_usd || 0) >= 0;
+        eventTrigger = {
+          tag: won ? "TRADE WON" : "CIERRE",
+          aMsg: won ? "Operacion WON! +PnL en sala" : "Cierre ejecutado, revisando R:R",
+          bMsg: `WR ${Number(state.metrics?.win_rate_pct ?? state.metrics?.win_rate ?? 0).toFixed(1)}% actualizado`,
+        };
+        if (won) {
+          for (const ag of sim.agents) {
+            ag.celebrateUntil = now + 6500;
+          }
+        }
+      }
+
+      if (!eventTrigger && pendingCount > sim.prevPendingCount) {
+        eventTrigger = {
+          tag: "LIMIT",
+          aMsg: `${pendingCount} ordenes LIMIT en libro`,
+          bMsg: "Sincronizando cola con puente MT5",
+        };
+      }
     }
 
-    if (!eventTrigger && sim.prevPendingCount > 0 && pendingCount > sim.prevPendingCount) {
-      eventTrigger = {
-        tag: "LIMIT",
-        aMsg: `${pendingCount} ordenes LIMIT en libro`,
-        bMsg: "Sincronizando cola con puente MT5",
-      };
-    }
-
+    sim.hasInitializedTelemetry = true;
     sim.prevOpIds = currentOpIds;
     sim.prevPendingCount = pendingCount;
     sim.prevClosedTrades = closedTrades;
@@ -396,25 +442,31 @@ export default function PixelTradingFloor({
     for (const a of sim.agents) {
       if (a.phase === "WAR_ROOM_TALK" || a.phase === "WALK_TO_WAR_ROOM") {
         a.phase = "WALK_TO_DESK";
-        a.targetX = a.deskX;
-        a.targetY = a.deskY;
+        a.waypoints = buildPathAroundTable(a.x, a.y, a.deskX, a.deskY);
+        const firstWp = a.waypoints[0];
+        a.targetX = firstWp.x;
+        a.targetY = firstWp.y;
         a.meetingSlot = null;
       }
     }
 
     const offset = (Math.floor(now / 7000) + sim.tick) % sim.agents.length;
-    const agA = sim.agents[offset];
-    const agB = sim.agents[(offset + 1) % sim.agents.length];
+    const candA = sim.agents[offset];
+    const candB = sim.agents[(offset + 1) % sim.agents.length];
+    // Assign left slot (0) to whichever analyst sits further left so they avoid crossing paths
+    const [agA, agB] = candA.deskX <= candB.deskX ? [candA, candB] : [candB, candA];
 
     agA.phase = "WALK_TO_WAR_ROOM";
     agA.meetingSlot = 0;
-    agA.targetX = WAR_ROOM_SLOTS[0].x;
-    agA.targetY = WAR_ROOM_SLOTS[0].y;
+    agA.waypoints = buildPathAroundTable(agA.x, agA.y, WAR_ROOM_SLOTS[0].x, WAR_ROOM_SLOTS[0].y);
+    agA.targetX = agA.waypoints[0].x;
+    agA.targetY = agA.waypoints[0].y;
 
     agB.phase = "WALK_TO_WAR_ROOM";
     agB.meetingSlot = 1;
-    agB.targetX = WAR_ROOM_SLOTS[1].x;
-    agB.targetY = WAR_ROOM_SLOTS[1].y;
+    agB.waypoints = buildPathAroundTable(agB.x, agB.y, WAR_ROOM_SLOTS[1].x, WAR_ROOM_SLOTS[1].y);
+    agB.targetX = agB.waypoints[0].x;
+    agB.targetY = agB.waypoints[0].y;
 
     const fullA = customA || agA.data.thought || "Revisando liquidez y estructura.";
     const fullB = customB || agB.data.thought || "Confirmando sesgo y gestion de riesgo.";
@@ -497,8 +549,9 @@ export default function PixelTradingFloor({
         sim.meeting = null;
         for (const ag of sim.agents) {
           ag.phase = "WALK_TO_DESK";
-          ag.targetX = ag.deskX;
-          ag.targetY = ag.deskY;
+          ag.waypoints = buildPathAroundTable(ag.x, ag.y, ag.deskX, ag.deskY);
+          ag.targetX = ag.waypoints[0].x;
+          ag.targetY = ag.waypoints[0].y;
           ag.meetingSlot = null;
         }
       }
@@ -521,7 +574,12 @@ export default function PixelTradingFloor({
           if (dist <= 4) {
             ag.x = ag.targetX;
             ag.y = ag.targetY;
-            if (ag.phase === "WALK_TO_WAR_ROOM" && ag.meetingSlot !== null) {
+            if (ag.waypoints.length > 1) {
+              ag.waypoints.shift();
+              ag.targetX = ag.waypoints[0].x;
+              ag.targetY = ag.waypoints[0].y;
+            } else if (ag.phase === "WALK_TO_WAR_ROOM" && ag.meetingSlot !== null) {
+              ag.waypoints = [];
               ag.phase = "WAR_ROOM_TALK";
               ag.facing = WAR_ROOM_SLOTS[ag.meetingSlot].facing;
               ag.spriteState =
@@ -529,6 +587,7 @@ export default function PixelTradingFloor({
                   ? "celebrating"
                   : "pointing";
             } else {
+              ag.waypoints = [];
               ag.phase = "AT_DESK";
               ag.meetingSlot = null;
               ag.facing = ag.deskX < CANVAS_W / 2 ? "right" : "left";
@@ -586,14 +645,18 @@ export default function PixelTradingFloor({
               sim.meeting.turnStartedAt = now;
               const firstLine = sim.meeting.lines[0];
               const speaker = firstLine.speakerIdx === 0 ? agA : agB;
-              const app = getAgentAppearance(speaker.id, speaker.index);
+              const app = resolveAgentAppearance(
+                speaker?.data ?? { id: speaker?.id },
+                speaker?.index ?? 0
+              );
+              const tieMain = app?.tie?.main || DEFAULT_AGENT_APPEARANCE.tie.main;
               onLogRef.current({
                 id: `wr-${speaker.id}-${Math.round(now)}`,
                 time: formatNowTime(),
                 agentId: speaker.id,
-                agentName: speaker.data.name,
-                accent: speaker.data.accent || app.tie.main,
-                tieColor: app.tie.main,
+                agentName: speaker.data?.name || speaker.id,
+                accent: speaker.data?.accent || tieMain,
+                tieColor: tieMain,
                 text: firstLine.fullText,
                 tag: firstLine.tag,
               });
@@ -605,13 +668,15 @@ export default function PixelTradingFloor({
               if (sim.meeting.turnIdx >= sim.meeting.lines.length) {
                 // End meeting -> walk back to desks
                 agA.phase = "WALK_TO_DESK";
-                agA.targetX = agA.deskX;
-                agA.targetY = agA.deskY;
+                agA.waypoints = buildPathAroundTable(agA.x, agA.y, agA.deskX, agA.deskY);
+                agA.targetX = agA.waypoints[0].x;
+                agA.targetY = agA.waypoints[0].y;
                 agA.meetingSlot = null;
 
                 agB.phase = "WALK_TO_DESK";
-                agB.targetX = agB.deskX;
-                agB.targetY = agB.deskY;
+                agB.waypoints = buildPathAroundTable(agB.x, agB.y, agB.deskX, agB.deskY);
+                agB.targetX = agB.waypoints[0].x;
+                agB.targetY = agB.waypoints[0].y;
                 agB.meetingSlot = null;
 
                 sim.meeting = null;
@@ -620,14 +685,18 @@ export default function PixelTradingFloor({
                 sim.meeting.turnStartedAt = now;
                 const line = sim.meeting.lines[sim.meeting.turnIdx];
                 const speaker = line.speakerIdx === 0 ? agA : agB;
-                const app = getAgentAppearance(speaker.id, speaker.index);
+                const app = resolveAgentAppearance(
+                  speaker?.data ?? { id: speaker?.id },
+                  speaker?.index ?? 0
+                );
+                const tieMain = app?.tie?.main || DEFAULT_AGENT_APPEARANCE.tie.main;
                 onLogRef.current({
                   id: `wr-${speaker.id}-${sim.meeting.turnIdx}-${Math.round(now)}`,
                   time: formatNowTime(),
                   agentId: speaker.id,
-                  agentName: speaker.data.name,
-                  accent: speaker.data.accent || app.tie.main,
-                  tieColor: app.tie.main,
+                  agentName: speaker.data?.name || speaker.id,
+                  accent: speaker.data?.accent || tieMain,
+                  tieColor: tieMain,
                   text: line.fullText,
                   tag: line.tag,
                 });
@@ -685,12 +754,14 @@ export default function PixelTradingFloor({
           y: ag.y,
           draw: () => {
             const { canvas: spr, appearance } = getAgentSpriteCanvas(
-              ag.id,
+              ag?.data ?? { id: ag.id },
               ag.index,
               ag.spriteState,
               animFrame,
               ag.facing
             );
+            const tieMain =
+              appearance?.tie?.main || DEFAULT_AGENT_APPEARANCE.tie.main;
             const drawX = Math.round(ag.x - SPRITE_W / 2);
             const drawY = Math.round(ag.y - SPRITE_H);
 
@@ -732,6 +803,7 @@ export default function PixelTradingFloor({
               const floatOffset = (Math.floor(sim.tick / 14) % 4) * 4;
               const zy = Math.max(WALL_TRIM_BOTTOM + 14, drawY - 6 - floatOffset);
               ctx.textAlign = "left";
+              ctx.textBaseline = "middle";
               ctx.font = "bold 14px 'JetBrains Mono', monospace";
               ctx.fillStyle = "#93c5fd";
               ctx.fillText("Zzz", drawX + SPRITE_W - 22, zy);
@@ -751,10 +823,10 @@ export default function PixelTradingFloor({
               pillY,
               pillW,
               2,
-              isSelected ? "#38bdf8" : appearance.tie.main
+              isSelected ? "#38bdf8" : tieMain
             );
             // Tiny tie color swatch inside nameplate
-            drawPixelRect(ctx, pillX + 4, pillY + 6, 5, 6, appearance.tie.main);
+            drawPixelRect(ctx, pillX + 4, pillY + 6, 5, 6, tieMain);
             ctx.textAlign = "left";
             ctx.textBaseline = "middle";
             ctx.fillStyle = isSelected ? "#7dd3fc" : "#e2e8f0";
@@ -771,13 +843,17 @@ export default function PixelTradingFloor({
       // Collect and draw Speech Bubbles (strictly below LED Wall & non-overlapping)
       const bubbles: BubbleRect[] = [];
       if (activeBubbleAgent && activeBubbleText) {
-        const app = getAgentAppearance(activeBubbleAgent.id, activeBubbleAgent.index);
+        const app = resolveAgentAppearance(
+          activeBubbleAgent?.data ?? { id: activeBubbleAgent?.id },
+          activeBubbleAgent?.index ?? 0
+        );
+        const tieMain = app?.tie?.main || DEFAULT_AGENT_APPEARANCE.tie.main;
         bubbles.push(
           buildBubbleRect(
             ctx,
             activeBubbleAgent,
             activeBubbleText,
-            activeBubbleAgent.data.accent || app.tie.main
+            activeBubbleAgent.data?.accent || tieMain
           )
         );
       } else if (!isSystemPaused && sim.agents.length > 0 && !sim.meeting) {
@@ -786,13 +862,14 @@ export default function PixelTradingFloor({
         const phaseInCycle = sim.tick % 360;
         const ag = sim.agents[rotIdx];
         if (ag && phaseInCycle < 190 && ag.phase === "AT_DESK") {
-          const app = getAgentAppearance(ag.id, ag.index);
+          const app = resolveAgentAppearance(ag?.data ?? { id: ag?.id }, ag?.index ?? 0);
+          const tieMain = app?.tie?.main || DEFAULT_AGENT_APPEARANCE.tie.main;
           const snippet = truncateBubbleText(
-            ag.data.thought || ag.data.metric || "Monitoreando mercado",
+            ag.data?.thought || ag.data?.metric || "Monitoreando mercado",
             42
           );
           bubbles.push(
-            buildBubbleRect(ctx, ag, snippet, ag.data.accent || app.tie.main)
+            buildBubbleRect(ctx, ag, snippet, ag.data?.accent || tieMain)
           );
         }
       }
@@ -836,22 +913,30 @@ export default function PixelTradingFloor({
 
     let bx = Math.round(agent.x - w / 2);
     let by = Math.round(headY - h - 14);
+    let tailDir: BubbleRect["tailDir"] = "down";
 
     // Strictly keep bubbles below the LED Wall!
     const minBubbleY = WALL_TRIM_BOTTOM + 6;
     if (by < minBubbleY) {
-      by = minBubbleY;
+      by = minBubbleY + 6;
       // Shift horizontally beside the head if vertically clamped near top row
       if (agent.x < CANVAS_W / 2) {
-        bx = Math.round(agent.x + SPRITE_W / 2 + 8);
+        bx = Math.round(agent.x + SPRITE_W / 2 + 10);
+        tailDir = "left";
       } else {
-        bx = Math.round(agent.x - SPRITE_W / 2 - w - 8);
+        bx = Math.round(agent.x - SPRITE_W / 2 - w - 10);
+        tailDir = "right";
       }
     }
 
     bx = Math.max(14, Math.min(CANVAS_W - w - 14, bx));
-    const tailX = Math.max(bx + 14, Math.min(bx + w - 14, Math.round(agent.x)));
-    const tailY = by + h;
+    const tailX =
+      tailDir === "left"
+        ? bx
+        : tailDir === "right"
+        ? bx + w
+        : Math.max(bx + 14, Math.min(bx + w - 14, Math.round(agent.x)));
+    const tailY = tailDir === "down" ? by + h : by + Math.floor(h / 2);
 
     return {
       x: bx,
@@ -860,6 +945,7 @@ export default function PixelTradingFloor({
       h,
       tailX,
       tailY,
+      tailDir,
       text,
       speakerName: agent.data.name,
       borderColor,
@@ -874,6 +960,7 @@ export default function PixelTradingFloor({
       const overlapY = a.y < b.y + b.h + 8 && a.y + a.h + 8 > b.y;
       if (overlapX && overlapY) {
         b.y = Math.max(WALL_TRIM_BOTTOM + 6, a.y + a.h + 12);
+        b.tailY = b.tailDir === "down" ? b.y + b.h : b.y + Math.floor(b.h / 2);
       }
     }
   }
@@ -886,11 +973,25 @@ export default function PixelTradingFloor({
     drawPixelRect(ctx, b.x + 2, b.y + 2, b.w - 4, b.h - 4, "#0b1120");
 
     // Pixel tail pointing toward speaker
-    drawPixelRect(ctx, b.tailX - 5, b.tailY - 2, 10, 4, "#0b1120");
-    drawPixelRect(ctx, b.tailX - 6, b.tailY, 2, 4, b.borderColor);
-    drawPixelRect(ctx, b.tailX + 4, b.tailY, 2, 4, b.borderColor);
-    drawPixelRect(ctx, b.tailX - 4, b.tailY + 2, 8, 4, "#0b1120");
-    drawPixelRect(ctx, b.tailX - 3, b.tailY + 6, 6, 2, b.borderColor);
+    if (b.tailDir === "down") {
+      drawPixelRect(ctx, b.tailX - 5, b.tailY - 2, 10, 4, "#0b1120");
+      drawPixelRect(ctx, b.tailX - 6, b.tailY, 2, 4, b.borderColor);
+      drawPixelRect(ctx, b.tailX + 4, b.tailY, 2, 4, b.borderColor);
+      drawPixelRect(ctx, b.tailX - 4, b.tailY + 2, 8, 4, "#0b1120");
+      drawPixelRect(ctx, b.tailX - 3, b.tailY + 6, 6, 2, b.borderColor);
+    } else if (b.tailDir === "left") {
+      drawPixelRect(ctx, b.tailX - 2, b.tailY - 5, 4, 10, "#0b1120");
+      drawPixelRect(ctx, b.tailX - 4, b.tailY - 6, 4, 2, b.borderColor);
+      drawPixelRect(ctx, b.tailX - 4, b.tailY + 4, 4, 2, b.borderColor);
+      drawPixelRect(ctx, b.tailX - 6, b.tailY - 4, 4, 8, "#0b1120");
+      drawPixelRect(ctx, b.tailX - 8, b.tailY - 3, 2, 6, b.borderColor);
+    } else {
+      drawPixelRect(ctx, b.tailX - 2, b.tailY - 5, 4, 10, "#0b1120");
+      drawPixelRect(ctx, b.tailX, b.tailY - 6, 4, 2, b.borderColor);
+      drawPixelRect(ctx, b.tailX, b.tailY + 4, 4, 2, b.borderColor);
+      drawPixelRect(ctx, b.tailX + 2, b.tailY - 4, 4, 8, "#0b1120");
+      drawPixelRect(ctx, b.tailX + 6, b.tailY - 3, 2, 6, b.borderColor);
+    }
 
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";

@@ -137,8 +137,9 @@ export function drawPanoramicLedWall(
   const rrRatio = Number(metrics.rr_ratio || 1.65);
   const activeCount = Number(metrics.active_count || 0);
   const pendingCount = Number(metrics.pending_count || 0);
-  const shieldActive = (roomState?.agents || []).some(
-    (a: any) => a.status === "shield_active"
+  const roomAgents = Array.isArray(roomState?.agents) ? roomState.agents : [];
+  const shieldActive = roomAgents.some(
+    (a: any) => a?.status === "shield_active"
   );
 
   // --- Header Strip inside LED Wall ---

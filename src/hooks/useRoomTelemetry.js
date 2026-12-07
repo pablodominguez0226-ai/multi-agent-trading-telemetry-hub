@@ -16,7 +16,16 @@ export function useRoomTelemetry() {
           const res = await fetch(room.endpoint, { cache: "no-store" });
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           const json = await res.json();
-          return [room.id, json];
+          const safeJson = json && typeof json === "object" ? json : {};
+          return [
+            room.id,
+            {
+              ...safeJson,
+              agents: Array.isArray(safeJson?.agents) ? safeJson.agents : [],
+              operations: Array.isArray(safeJson?.operations) ? safeJson.operations : [],
+              radar: Array.isArray(safeJson?.radar) ? safeJson.radar : [],
+            },
+          ];
         } catch (err) {
           return [
             room.id,
