@@ -246,7 +246,7 @@ def _read_deriv_db(db_path) -> tuple[BotMetrics, Mt5QueueSummary, list[dict], bo
             if c_at is not None and (now - c_at) > STALE_QUEUE_THRESHOLD_SEC:
                 stale_queued += 1
 
-        if status.startswith("ERROR"):
+        if status.startswith("ERROR") and status not in {"ERROR_PENDING_NOT_FILLED", "ERROR_NOT_IMPROVED"}:
             recent_errors.append(f"#{r['id']} {r['symbol']} {raw_action}: {status}")
             if c_at is not None and (now - c_at) <= RECENT_ERROR_WINDOW_SEC:
                 recent_retcode_errors += 1

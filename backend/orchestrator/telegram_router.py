@@ -90,28 +90,79 @@ class TelegramRouter:
             logger.warning("Telegram request error on %s: %s", method, exc)
             return {"ok": False, "error": str(exc)}
 
-    async def send_message(self, text: str, chat_id: str | None = None) -> bool:
+    async def send_message(
+        self,
+        text: str,
+        chat_id: str | None = None,
+        reply_markup: dict[str, Any] | None = None,
+    ) -> bool:
         target_chat = str(chat_id or self.chat_id).strip()
         if self.standby or not target_chat:
             logger.info("[Telegram STANDBY] %s", text.replace("\n", " | "))
             return False
+        payload: dict[str, Any] = {
+            "chat_id": target_chat,
+            "text": text[:4000],
+            "disable_web_page_preview": True,
+        }
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
         res = await asyncio.to_thread(
             self._api_call_sync,
             "sendMessage",
-            {
-                "chat_id": target_chat,
-                "text": text[:4000],
-                "disable_web_page_preview": True,
-            },
+            payload,
             10.0,
         )
+        return bool(res.get("ok"))
+
+    async def edit_message(
+        self,
+        *,
+        chat_id: str,
+        message_id: int,
+        text: str,
+        reply_markup: dict[str, Any] | None = None,
+    ) -> bool:
+        if self.standby or not chat_id:
+            return False
+        payload: dict[str, Any] = {
+            "chat_id": chat_id,
+            "message_id": int(message_id),
+            "text": text[:4000],
+            "disable_web_page_preview": True,
+        }
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+        res = await asyncio.to_thread(self._api_call_sync, "editMessageText", payload, 10.0)
+        return bool(res.get("ok"))
+
+    async def answer_callback(self, callback_query_id: str, text: str = "") -> bool:
+        if self.standby or not callback_query_id:
+            return False
+        payload: dict[str, Any] = {"callback_query_id": str(callback_query_id)}
+        if text:
+            payload["text"] = text[:180]
+        res = await asyncio.to_thread(self._api_call_sync, "answerCallbackQuery", payload, 5.0)
         return bool(res.get("ok"))
 
     async def notify_anomaly_event(self, anomaly: dict[str, Any], event_type: str) -> bool:
         """Apply anti-spam deduplication by fingerprint and dispatch alert only on NEW/ESCALATED/RESOLVED."""
         fp = str(anomaly.get("fingerprint") or anomaly.get("code") or "unknown")
+        code = str(anomaly.get("code") or "").upper()
+        eng = str(anomaly.get("engine") or "").lower()
         sev = str(anomaly.get("severity") or "INFO").upper()
         now = time.time()
+
+        if event_type in {"NEW", "ESCALATED"} and code in {
+            "MT5_OFFLINE",
+            "MT5_BRIDGE_OFFLINE",
+            "FEED_STALE",
+            "MT5_LATENCY_HIGH",
+        }:
+            cp = self.store.get_control_plane()
+            g_state = str(cp.get("global_state") or "RUNNING").upper()
+            if g_state == "PAUSED" or (eng in {"btc", "gold", "deriv"} and not bool(cp.get(f"{eng}_enabled", 1))):
+                return False
 
         if event_type == "RESOLVED":
             self._alert_cache.pop(fp, None)
@@ -145,7 +196,11 @@ class TelegramRouter:
                 res = await asyncio.to_thread(
                     self._api_call_sync,
                     "getUpdates",
-                    {"offset": self._offset, "timeout": 20, "allowed_updates": ["message"]},
+                    {
+                        "offset": self._offset,
+                        "timeout": 20,
+                        "allowed_updates": ["message", "callback_query"],
+                    },
                     25.0,
                 )
                 if res.get("ok"):
@@ -153,6 +208,10 @@ class TelegramRouter:
                         uid = int(upd.get("update_id", 0))
                         if uid >= self._offset:
                             self._offset = uid + 1
+                        cb = upd.get("callback_query")
+                        if isinstance(cb, dict):
+                            await self._handle_callback_query(cb)
+                            continue
                         msg = upd.get("message") or {}
                         await self._handle_message(msg)
                 else:
@@ -175,77 +234,206 @@ class TelegramRouter:
         if not text.startswith("/"):
             return
 
-        reply = await self.dispatch_command_text(text)
+        reply, markup = await self.dispatch_command(text)
         if reply:
-            await self.send_message(reply, chat_id=incoming_chat_id)
+            await self.send_message(reply, chat_id=incoming_chat_id, reply_markup=markup)
+
+    async def _handle_callback_query(self, cb: dict[str, Any]) -> None:
+        cb_id = str(cb.get("id") or "")
+        cb_data = str(cb.get("data") or "").strip()
+        msg = cb.get("message") or {}
+        chat_id = str((msg.get("chat") or {}).get("id") or "").strip()
+        message_id = msg.get("message_id")
+        if not chat_id or chat_id != self.chat_id:
+            if chat_id:
+                logger.warning("Rejected Telegram callback from unauthorized chat_id=%s", chat_id)
+            return
+
+        feedback = "Actualizado"
+        if cb_data == "pause:all":
+            res = await self.execute_command("PAUSE_ALL", None, "telegram_btn")
+            feedback = "3 motores pausados" if res.get("ok") else str(res.get("message") or "Error")
+        elif cb_data == "resume:all":
+            res = await self.execute_command("RESUME_ALL", None, "telegram_btn")
+            feedback = "3 motores reanudados" if res.get("ok") else str(res.get("message") or "Error")
+        elif cb_data.startswith("pause:"):
+            eng = cb_data.split(":", 1)[1]
+            try:
+                norm = normalize_engine_name(eng)
+                res = await self.execute_command("PAUSE_ENGINE", norm, "telegram_btn")
+                feedback = f"{norm.upper()} pausado" if res.get("ok") else str(res.get("message") or "Error")
+            except ValueError:
+                feedback = "Motor inválido"
+        elif cb_data.startswith("resume:"):
+            eng = cb_data.split(":", 1)[1]
+            try:
+                norm = normalize_engine_name(eng)
+                res = await self.execute_command("RESUME_ENGINE", norm, "telegram_btn")
+                feedback = f"{norm.upper()} reanudado" if res.get("ok") else str(res.get("message") or "Error")
+            except ValueError:
+                feedback = "Motor inválido"
+        elif cb_data == "fix:all":
+            res = await self.execute_command("RECONCILE", None, "telegram_btn")
+            feedback = "Reconciliado" if res.get("ok") else str(res.get("message") or "Error")
+        elif cb_data == "status:refresh":
+            feedback = "Estado actualizado"
+
+        await self.answer_callback(cb_id, feedback)
+        panel_text, markup = self._build_status_response()
+        if message_id is not None:
+            edited = await self.edit_message(
+                chat_id=chat_id,
+                message_id=int(message_id),
+                text=panel_text,
+                reply_markup=markup,
+            )
+            if not edited:
+                await self.send_message(panel_text, chat_id=chat_id, reply_markup=markup)
+        else:
+            await self.send_message(panel_text, chat_id=chat_id, reply_markup=markup)
 
     async def dispatch_command_text(self, text: str) -> str:
-        """Parse and execute a Telegram slash command (also reusable in tests)."""
+        """Parse and execute a Telegram slash command returning text (reusable in tests)."""
+        reply, _ = await self.dispatch_command(text)
+        return reply
+
+    async def dispatch_command(self, text: str) -> tuple[str, dict[str, Any] | None]:
+        """Parse and execute a Telegram slash command returning (text, inline_markup)."""
         parts = text.strip().split()
         raw_cmd = parts[0].split("@", 1)[0].lower()
         arg = parts[1].lower() if len(parts) > 1 else None
 
-        if raw_cmd == "/status_all":
-            return self._format_status_all()
+        if raw_cmd in {"/status", "/status_all"}:
+            return self._build_status_response()
 
         if raw_cmd == "/risk_status":
-            return self._format_risk_status()
+            return self._format_risk_status(), None
 
         if raw_cmd == "/pause_all":
             res = await self.execute_command("PAUSE_ALL", None, "telegram")
-            return f"PAUSE_ALL: {res.get('message')}"
+            panel, markup = self._build_status_response()
+            return f"PAUSE_ALL: {res.get('message')}\n\n{panel}", markup
 
         if raw_cmd == "/resume_all":
             res = await self.execute_command("RESUME_ALL", None, "telegram")
-            if not res.get("ok"):
-                return f"BLOQUEADO: {res.get('message')}"
-            return f"RESUME_ALL: {res.get('message')}"
+            panel, markup = self._build_status_response()
+            prefix = "RESUME_ALL" if res.get("ok") else "BLOQUEADO"
+            return f"{prefix}: {res.get('message')}\n\n{panel}", markup
 
-        if raw_cmd == "/reconcile":
+        if raw_cmd in {"/reconcile", "/fix"}:
             res = await self.execute_command("RECONCILE", None, "telegram")
-            return f"RECONCILE: {res.get('message')}"
+            panel, markup = self._build_status_response()
+            return f"RECONCILE: {res.get('message')}\n\n{panel}", markup
+
+        if raw_cmd.startswith("/pause_") or raw_cmd.startswith("/resume_"):
+            is_pause = raw_cmd.startswith("/pause_")
+            eng_raw = raw_cmd.split("_", 1)[1]
+            try:
+                engine = normalize_engine_name(eng_raw)
+            except ValueError:
+                return f"Motor invalido '{eng_raw}'. Usa: btc, gold o deriv.", None
+            action = "PAUSE_ENGINE" if is_pause else "RESUME_ENGINE"
+            res = await self.execute_command(action, engine, "telegram")
+            prefix = "OK" if res.get("ok") else "BLOQUEADO"
+            panel, markup = self._build_status_response()
+            return f"{prefix} ({engine.upper()}): {res.get('message')}\n\n{panel}", markup
 
         if raw_cmd in {"/pause", "/resume"}:
             if not arg:
-                return f"Uso: {raw_cmd} <btc|gold|deriv>"
+                return f"Uso: {raw_cmd} <btc|gold|deriv>", None
             try:
                 engine = normalize_engine_name(arg)
             except ValueError:
-                return f"Motor invalido '{arg}'. Usa: btc, gold o deriv."
+                return f"Motor invalido '{arg}'. Usa: btc, gold o deriv.", None
             action = "PAUSE_ENGINE" if raw_cmd == "/pause" else "RESUME_ENGINE"
             res = await self.execute_command(action, engine, "telegram")
             prefix = "OK" if res.get("ok") else "BLOQUEADO"
-            return f"{prefix} ({engine.upper()}): {res.get('message')}"
+            panel, markup = self._build_status_response()
+            return f"{prefix} ({engine.upper()}): {res.get('message')}\n\n{panel}", markup
 
         return (
-            "Comandos disponibles:\n"
-            "/status_all\n"
+            "Bot Maestro — Comandos disponibles:\n"
+            "/status — Panel unificado y botones de control\n"
             "/pause_all | /resume_all\n"
-            "/pause <btc|gold|deriv> | /resume <btc|gold|deriv>\n"
-            "/risk_status\n"
-            "/reconcile"
+            "/pause <btc|deriv|gold> | /resume <btc|deriv|gold>\n"
+            "/pause_btc | /resume_btc | /pause_deriv | /resume_deriv | /pause_gold | /resume_gold\n"
+            "/fix | /reconcile — Limpieza y reconciliación forzada\n"
+            "/risk_status — Drawdown y PnL diario",
+            self._build_status_keyboard(self.store.get_control_plane()),
         )
 
-    def _format_status_all(self) -> str:
+    def _build_status_keyboard(self, cp: dict[str, Any]) -> dict[str, Any]:
+        global_paused = str(cp.get("global_state") or "RUNNING").upper() == "PAUSED"
+        row1 = []
+        for eng, label in (("btc", "BTC"), ("deriv", "DERIV"), ("gold", "GOLD")):
+            enabled = bool(cp.get(f"{eng}_enabled", 1)) and not global_paused
+            if enabled:
+                row1.append({"text": f"⏸ {label}", "callback_data": f"pause:{eng}"})
+            else:
+                row1.append({"text": f"▶️ {label}", "callback_data": f"resume:{eng}"})
+        row2 = [
+            {"text": "⏸ Pause All", "callback_data": "pause:all"},
+            {"text": "▶️ Resume All", "callback_data": "resume:all"},
+        ]
+        row3 = [
+            {"text": "🔧 Fix / Reconcile", "callback_data": "fix:all"},
+            {"text": "🔄 Actualizar", "callback_data": "status:refresh"},
+        ]
+        return {"inline_keyboard": [row1, row2, row3]}
+
+    def _build_status_response(self) -> tuple[str, dict[str, Any]]:
         health = self.store.get_health_payload()
+        text = self._format_status_all(health=health)
+        markup = self._build_status_keyboard(health["control_plane"])
+        return text, markup
+
+    def _format_status_all(self, health: dict[str, Any] | None = None) -> str:
+        health = health or self.store.get_health_payload()
         cp = health["control_plane"]
         hbs = health["heartbeats"]
+        risk = health["aggregated_risk"]
         anomalies = health["active_anomalies"]
+        now = time.time()
+        g_state = str(cp.get("global_state") or "RUNNING").upper()
         lines = [
-            f"ORQUESTADOR: {cp.get('global_state')} ({cp.get('state_reason') or 'OK'})",
-            f"Habilitados: BTC={bool(cp.get('btc_enabled'))} | GOLD={bool(cp.get('gold_enabled'))} | DERIV={bool(cp.get('deriv_enabled'))}",
+            f"ORQUESTADOR: {g_state} ({cp.get('state_reason') or 'OK'})",
+            f"PnL Dia Total: ${risk['total_daily_pnl_usd']:+.2f} (Real: ${risk['daily_realized_pnl_usd']:+.2f} | Flot: ${risk['floating_pnl_usd']:+.2f}) | DD: ${risk['daily_drawdown_usd']:.2f}/${risk['max_daily_dd_usd']:.2f}",
         ]
-        for eng in ("gold", "btc", "deriv"):
+        for eng in ("btc", "deriv", "gold"):
             hb = hbs.get(eng, {})
             meta = hb.get("meta") or {}
-            svc_state = meta.get("systemd_state", "unknown")
-            mt5_lat = meta.get("mt5_latency_ms")
-            lat_txt = f"{mt5_lat:.0f}ms" if isinstance(mt5_lat, (int, float)) else "n/a"
+            svc_state = str(meta.get("systemd_state") or "unknown").lower()
+            enabled = bool(cp.get(f"{eng}_enabled", 1))
+            if svc_state != "active" and svc_state != "unknown":
+                eng_state = "OFFLINE"
+            elif g_state == "PAUSED" or not enabled or str(hb.get("status") or "").upper() == "PAUSED":
+                eng_state = "PAUSED"
+            elif not hb:
+                eng_state = "OFFLINE"
+            else:
+                eng_state = str(hb.get("status") or "RUNNING").upper()
+
+            mt5_ts = meta.get("mt5_ts")
+            if isinstance(mt5_ts, (int, float)) and mt5_ts > 0:
+                mt5_age_txt = f"{max(0, int(now - float(mt5_ts)))}s"
+            else:
+                mt5_age_txt = "N/A"
+            er = (risk.get("per_engine") or {}).get(eng, {})
+            eng_pnl = float(er.get("total_daily_pnl_usd") or 0.0)
+            eng_anoms = [a.get("code") for a in anomalies if str(a.get("engine") or "").lower() == eng]
+            anom_txt = ",".join(str(c) for c in eng_anoms) if eng_anoms else "0"
             lines.append(
-                f"- {eng.upper()}: svc={svc_state} | st={hb.get('status', 'UNKNOWN')} | "
-                f"pos={hb.get('open_positions', 0)} | pend={hb.get('pending_orders', 0)} | MT5_lat={lat_txt}"
+                f"- {eng.upper()}: {eng_state} | mt5_age={mt5_age_txt} | "
+                f"PnL=${eng_pnl:+.2f} | pos={hb.get('open_positions', 0)} pend={hb.get('pending_orders', 0)} | anom={anom_txt}"
             )
-        lines.append(f"Anomalias activas: {len(anomalies)}")
+        other_anoms = [
+            f"{a.get('engine', 'global')}:{a.get('code')}"
+            for a in anomalies
+            if str(a.get("engine") or "").lower() not in {"btc", "deriv", "gold"}
+        ]
+        lines.append(
+            f"Anomalias activas: {len(anomalies)}" + (f" ({', '.join(other_anoms)})" if other_anoms else "")
+        )
         return "\n".join(lines)
 
     def _format_risk_status(self) -> str:

@@ -6,6 +6,7 @@ import asyncio
 import datetime as dt
 import json
 import logging
+import math
 import sqlite3
 import time
 from pathlib import Path
@@ -16,7 +17,13 @@ from backend.orchestrator.config import (
     BOT_CONFIGS,
     EMERGENCY_CLOSE_POSITIONS,
     FEED_STALE_SEC,
+    GOLD_ROLLOVER_END_UTC,
+    GOLD_ROLLOVER_START_UTC,
+    MT5_AUTO_HEAL_COOLDOWN_SEC,
+    MT5_FAIL_THRESHOLD,
+    MT5_HEALTHCHECK_TIMEOUT_SEC,
     MT5_RECONNECT_CYCLES,
+    MT5_STABLE_RESOLVE_SEC,
     MT5_TELEMETRY_STALE_SEC,
     MT5_WINDOWS_HOST,
     ORCHESTRATOR_POLL_INTERVAL_SEC,
@@ -32,6 +39,7 @@ _STALE_QUEUE_SEC = 10.0
 _WAL_BLOAT_BYTES = 64 * 1024 * 1024
 _DESYNC_GRACE_SEC = 20.0
 _BTC_OPEN_GRACE_SEC = 20.0
+_RECONCILE_GRACE_SEC = 15.0
 
 
 def _is_gold_market_open(now_utc: dt.datetime | None = None) -> bool:
@@ -45,6 +53,28 @@ def _is_gold_market_open(now_utc: dt.datetime | None = None) -> bool:
     if wd == 6 and now.hour < 22:  # Sunday before 22:00 UTC
         return False
     return True
+
+
+def _parse_hhmm_utc(raw: str, default: dt.time) -> dt.time:
+    """Parse HH:MM UTC string safely with fallback."""
+    try:
+        parts = str(raw or "").strip().split(":")
+        if len(parts) != 2:
+            return default
+        return dt.time(hour=int(parts[0]), minute=int(parts[1]))
+    except (ValueError, TypeError):
+        return default
+
+
+def _is_gold_rollover_window(now_utc: dt.datetime | None = None) -> bool:
+    """Return True during the configured daily GOLD rollover/maintenance pause (UTC)."""
+    now = (now_utc or dt.datetime.now(tz=dt.timezone.utc)).astimezone(dt.timezone.utc)
+    current = now.timetz().replace(tzinfo=None)
+    start = _parse_hhmm_utc(GOLD_ROLLOVER_START_UTC, dt.time(0, 55))
+    end = _parse_hhmm_utc(GOLD_ROLLOVER_END_UTC, dt.time(3, 5))
+    if start <= end:
+        return start <= current < end
+    return current >= start or current < end
 
 
 def _parse_iso_epoch(raw: str | None) -> float | None:
@@ -72,8 +102,31 @@ class OrchestratorEngine:
         self.telegram = TelegramRouter(self.store, self.execute_command)
         self._task: asyncio.Task | None = None
         self._mt5_stable_cycles: int = 0
+        self._mt5_fail_cycles: int = 0
+        self._mt5_stable_since_mono: float | None = None
+        self._last_auto_heal_mono: float | None = None
         self._last_cycle_ts: float = 0.0
         self._running = False
+        self._reconcile_grace_until_mono: float | None = None
+        self._prev_global_state: str | None = None
+
+    def _update_reconcile_grace_window(self, global_state: str, now_mono: float) -> bool:
+        """Maintain the 15s post-startup / post-reconnect reconciliation grace window."""
+        if (
+            self._reconcile_grace_until_mono is None
+            or now_mono + _RECONCILE_GRACE_SEC < self._reconcile_grace_until_mono - 1.0
+        ):
+            self._reconcile_grace_until_mono = now_mono + _RECONCILE_GRACE_SEC
+        elif self._prev_global_state == "MT5_OFFLINE" and global_state in {"RUNNING", "ONLINE"}:
+            self._reconcile_grace_until_mono = now_mono + _RECONCILE_GRACE_SEC
+        self._prev_global_state = global_state
+        return now_mono < self._reconcile_grace_until_mono
+
+    def is_in_reconcile_grace(self, now_mono: float | None = None) -> bool:
+        if self._reconcile_grace_until_mono is None:
+            return True
+        cur = time.monotonic() if now_mono is None else now_mono
+        return cur < self._reconcile_grace_until_mono
 
     def start(self, *, start_telegram: bool = True) -> None:
         self._running = True
@@ -136,13 +189,37 @@ class OrchestratorEngine:
         probes = {k: await t for k, t in probe_tasks.items()}
         win_ok, win_reason = await win_task
 
-        # 2. Update engine_heartbeats in control_plane.db
+        # 2. Auto-reconcile expired/missing pending orders & desyncs BEFORE escalating alerts
+        manual_paused = self.store.get_manual_paused()
+        global_state = str(cp.get("global_state") or "RUNNING").upper()
+        now_mono = time.monotonic()
+        in_reconcile_grace = self._update_reconcile_grace_window(global_state, now_mono)
+        reconcile_probes = {
+            "gold": self._probe_gold_ro,
+            "btc": self._probe_btc_ro,
+            "deriv": self._probe_deriv_ro,
+        }
+        for eng in ("gold", "btc", "deriv"):
+            p = probes[eng]
+            if p.get("desync_reason") or int(p.get("expired_pending_count") or 0) > 0:
+                changed = await self._auto_reconcile_desync(eng, p, now, grace_active=in_reconcile_grace)
+                if changed:
+                    probes[eng] = await asyncio.to_thread(reconcile_probes[eng])
+
+        # 3. Update engine_heartbeats in control_plane.db
         for eng in ("gold", "btc", "deriv"):
             h = healths[eng]
             p = probes[eng]
             svc_active = h.active_state == "active"
+            eng_enabled = bool(cp.get(f"{eng}_enabled", 1))
+            is_paused = (
+                global_state == "PAUSED"
+                or not eng_enabled
+                or manual_paused.get(eng, False)
+                or bool(p.get("paused"))
+            )
             status_label = "RUNNING" if svc_active else h.active_state.upper()
-            if p.get("paused") and svc_active:
+            if is_paused and svc_active:
                 status_label = "PAUSED"
             self.store.upsert_heartbeat(
                 engine=eng,
@@ -158,29 +235,40 @@ class OrchestratorEngine:
                     "systemd_state": h.active_state,
                     "sub_state": h.sub_state,
                     "killswitch_flag": h.killswitch_active,
-                    "paused_flag": bool(p.get("paused")),
+                    "paused_flag": bool(is_paused),
                     "mt5_ts": p.get("mt5_ts"),
                     "mt5_latency_ms": p.get("mt5_latency_ms"),
                     "db_error": p.get("db_error"),
                 },
             )
 
-        # 3. Collect detected anomalies for this cycle
+        # 4. Collect detected anomalies for this cycle
         detected: list[dict[str, str]] = []
         self._detect_systemd_anomalies(healths, cp, detected)
         self._detect_db_anomalies(probes, detected)
-        self._detect_desync_anomalies(probes, now, detected)
+        if not in_reconcile_grace:
+            self._detect_desync_anomalies(probes, now, detected)
         self._detect_reject_loop_anomalies(probes, detected)
-        self._detect_feed_stale_anomalies(healths, probes, now, detected)
+        self._detect_feed_stale_anomalies(healths, probes, cp, manual_paused, now, detected)
+        await self._audit_duplicate_exposure_guard(probes, cp, detected)
 
-        # 4. Supervise MT5 Bridge / Windows 11 / Tailscale + Auto-Pause / Auto-Heal
-        await self._supervise_mt5_bridge(cp, healths, probes, win_ok, win_reason, now, detected)
+        # 5. Supervise MT5 Bridge / Windows 11 / Tailscale + Auto-Pause / Auto-Heal
+        await self._supervise_mt5_bridge(
+            cp,
+            healths,
+            probes,
+            win_ok,
+            win_reason,
+            now,
+            detected,
+            manual_paused=manual_paused,
+        )
 
-        # 5. Evaluate Drawdown Guard (Aggregated + Per-Engine)
+        # 6. Evaluate Drawdown Guard (Aggregated + Per-Engine)
         cp = self.store.get_control_plane()
         await self._evaluate_drawdown_guard(cp, detected)
 
-        # 6. Persist anomalies & emit anti-spam Telegram notifications
+        # 7. Persist anomalies & emit anti-spam Telegram notifications
         active_fps: set[str] = set()
         for item in detected:
             active_fps.add(item["fingerprint"])
@@ -188,9 +276,25 @@ class OrchestratorEngine:
             if event_type in {"NEW", "ESCALATED"}:
                 await self.telegram.notify_anomaly_event(anom, event_type)
 
+        # Also dispatch any externally ingested bot_event anomalies (from :8091/api/orchestrator/events)
+        for ext_anom in self.store.pop_pending_notify_anomalies():
+            ext_code = str(ext_anom.get("code") or "").upper()
+            ext_eng = str(ext_anom.get("engine") or "").lower()
+            ext_paused = (
+                str(cp.get("global_state") or "").upper() == "PAUSED"
+                or (ext_eng in {"btc", "gold", "deriv"} and not bool(cp.get(f"{ext_eng}_enabled", 1)))
+            )
+            if ext_paused and ext_code in {"MT5_OFFLINE", "MT5_BRIDGE_OFFLINE", "FEED_STALE", "MT5_LATENCY_HIGH"}:
+                continue
+            await self.telegram.notify_anomaly_event(ext_anom, "NEW")
+
+        cp_after = self.store.get_control_plane()
+        preserve_codes = {"CIRCUIT_BREAKER"}
+        if str(cp_after.get("global_state") or "").upper() == "MT5_OFFLINE":
+            preserve_codes.add("MT5_BRIDGE_OFFLINE")
         resolved_list = self.store.resolve_absent_anomalies(
             active_fps,
-            preserve_codes={"CIRCUIT_BREAKER"},
+            preserve_codes=preserve_codes,
         )
         for res_anom in resolved_list:
             await self.telegram.notify_anomaly_event(res_anom, "RESOLVED")
@@ -217,6 +321,7 @@ class OrchestratorEngine:
             "stale_queue_count": 0,
             "recent_rejects": 0,
             "desync_reason": None,
+            "expired_pending_count": 0,
             "feed_age_sec": None,
             "paused": False,
             "heartbeat_ts": None,
@@ -243,7 +348,7 @@ class OrchestratorEngine:
                 ).fetchone()
                 active_rows = conn.execute("SELECT id, opened_at FROM active_position").fetchall()
                 armed_rows = conn.execute(
-                    "SELECT id, created_at, status FROM armed_orders WHERE UPPER(COALESCE(status, '')) NOT IN ('CANCELLED', 'EXPIRED', 'FILLED')"
+                    "SELECT id, created_at, expires_at, status FROM armed_orders WHERE UPPER(COALESCE(status, '')) NOT IN ('CANCELLED', 'EXPIRED', 'FILLED')"
                 ).fetchall()
                 queue_rows = conn.execute(
                     """
@@ -278,6 +383,30 @@ class OrchestratorEngine:
         out["open_positions"] = len(active_rows) + (1 if has_mt5_pos and not active_rows else 0)
         out["pending_orders"] = len(armed_rows) + (1 if has_mt5_pend and not armed_rows else 0)
 
+        mt5_pos_list = mt5_tel.get("positions") if isinstance(mt5_tel.get("positions"), list) else mt5_tel.get("open_positions")
+        mt5_ord_list = mt5_tel.get("orders") if isinstance(mt5_tel.get("orders"), list) else mt5_tel.get("pending_orders")
+        btc_db_cnt = len(active_rows) + len(armed_rows)
+        btc_mt5_pos_cnt = (
+            sum(
+                1
+                for item in mt5_pos_list
+                if isinstance(item, dict) and str(item.get("symbol") or "BTCUSD").strip().upper() in {"", "BTCUSD", "BTCUSDT"}
+            )
+            if isinstance(mt5_pos_list, list)
+            else (1 if has_mt5_pos else 0)
+        )
+        btc_mt5_ord_cnt = (
+            sum(
+                1
+                for item in mt5_ord_list
+                if isinstance(item, dict) and str(item.get("symbol") or "BTCUSD").strip().upper() in {"", "BTCUSD", "BTCUSDT"}
+            )
+            if isinstance(mt5_ord_list, list)
+            else (1 if has_mt5_pend else 0)
+        )
+        btc_total_exp = max(btc_db_cnt, btc_mt5_pos_cnt + btc_mt5_ord_cnt)
+        out["symbol_exposure_counts"] = {"BTCUSD": btc_total_exp} if btc_total_exp > 0 else {}
+
         latencies: list[float] = []
         stale_q = 0
         recent_rejects = 0
@@ -305,7 +434,18 @@ class OrchestratorEngine:
         out["stale_queue_count"] = stale_q
         out["recent_rejects"] = recent_rejects
 
-        # Desync check: Python active_position vs MT5 has_position (with 20s grace for open/close transitions)
+        # Desync & expired pending check: Python active_position / armed_orders vs MT5
+        expired_pend = 0
+        for ar in armed_rows:
+            exp_at = float(ar["expires_at"]) if ar["expires_at"] else None
+            c_ep = float(ar["created_at"]) if ar["created_at"] else None
+            if exp_at and now > exp_at:
+                expired_pend += 1
+            elif mt5_ts and (now - mt5_ts) <= MT5_TELEMETRY_STALE_SEC and not has_mt5_pend:
+                if c_ep is None or (now - c_ep) > _DESYNC_GRACE_SEC:
+                    expired_pend += 1
+        out["expired_pending_count"] = expired_pend
+
         if mt5_ts and (now - mt5_ts) <= MT5_TELEMETRY_STALE_SEC:
             old_active = False
             for r in active_rows:
@@ -316,6 +456,8 @@ class OrchestratorEngine:
                 out["desync_reason"] = "Python tiene active_position abierta pero MT5 reporta has_position=false"
             elif has_mt5_pos and not active_rows and (now - mt5_ts) < 15.0:
                 out["desync_reason"] = "MT5 reporta posicion abierta sin registro en active_position de Python"
+            elif expired_pend > 0 and not out["desync_reason"]:
+                out["desync_reason"] = f"{expired_pend} orden(es) armada(s) expirada(s) o inexistente(s) en MT5"
 
         log_path = BOT_CONFIGS["btc"].log_path
         if log_path and log_path.is_file():
@@ -341,6 +483,7 @@ class OrchestratorEngine:
             "stale_queue_count": 0,
             "recent_rejects": 0,
             "desync_reason": None,
+            "expired_pending_count": 0,
             "feed_age_sec": None,
             "paused": False,
             "heartbeat_ts": None,
@@ -358,7 +501,7 @@ class OrchestratorEngine:
                     for r in conn.execute("SELECT key, value FROM bot_settings").fetchall()
                 }
                 setups = conn.execute(
-                    "SELECT id, symbol, status, ticket, created_at FROM pending_setups WHERE UPPER(COALESCE(status,'')) IN ('PENDING', 'TRIGGERED')"
+                    "SELECT id, symbol, status, ticket, created_at FROM pending_setups WHERE UPPER(COALESCE(status,'')) IN ('PENDING', 'TRIGGERED', 'FILLED')"
                 ).fetchall()
                 queue_rows = conn.execute(
                     "SELECT id, action, status, ticket, created_at FROM mt5_queue ORDER BY id DESC LIMIT 40"
@@ -397,11 +540,43 @@ class OrchestratorEngine:
         # Note: Deriv telemetry tracks cumulative realized_pnl_usd; avoid double-counting historical days unless separated
         out["daily_realized_pnl_usd"] = 0.0
 
-        triggered_rows = [r for r in setups if (r["status"] or "").upper() == "TRIGGERED"]
+        triggered_rows = [r for r in setups if (r["status"] or "").upper() in {"TRIGGERED", "FILLED"}]
         pending_rows = [r for r in setups if (r["status"] or "").upper() == "PENDING"]
-        mt5_open_pos = int(mt5_tel.get("open_positions") or 0)
+        raw_open_pos = mt5_tel.get("open_positions")
+        mt5_open_pos = len(raw_open_pos) if isinstance(raw_open_pos, list) else int(raw_open_pos or 0)
         out["open_positions"] = max(mt5_open_pos, len(triggered_rows))
         out["pending_orders"] = len(pending_rows)
+
+        db_sym_counts: dict[str, int] = {}
+        for r in setups:
+            s_u = str(r["symbol"] or "").strip().upper()
+            if s_u:
+                db_sym_counts[s_u] = db_sym_counts.get(s_u, 0) + 1
+
+        mt5_pos_items = (
+            raw_open_pos
+            if isinstance(raw_open_pos, list)
+            else (mt5_tel.get("open_positions_list") if isinstance(mt5_tel.get("open_positions_list"), list) else mt5_tel.get("positions"))
+        )
+        mt5_ord_items = (
+            mt5_tel.get("pending_orders")
+            if isinstance(mt5_tel.get("pending_orders"), list)
+            else (mt5_tel.get("pending_orders_list") if isinstance(mt5_tel.get("pending_orders_list"), list) else mt5_tel.get("orders"))
+        )
+        mt5_sym_counts: dict[str, int] = {}
+        for lst in (mt5_pos_items, mt5_ord_items):
+            if not isinstance(lst, list):
+                continue
+            for item in lst:
+                if not isinstance(item, dict):
+                    continue
+                s_u = str(item.get("symbol") or "").strip().upper()
+                if s_u:
+                    mt5_sym_counts[s_u] = mt5_sym_counts.get(s_u, 0) + 1
+        out["symbol_exposure_counts"] = {
+            s_u: max(db_sym_counts.get(s_u, 0), mt5_sym_counts.get(s_u, 0))
+            for s_u in (set(db_sym_counts) | set(mt5_sym_counts))
+        }
 
         stale_q = 0
         recent_rejects = 0
@@ -418,12 +593,17 @@ class OrchestratorEngine:
                     age_ms = round(age_sec * 1000.0, 1)
                     if max_stale_ms is None or age_ms > max_stale_ms:
                         max_stale_ms = age_ms
-            if st.startswith("ERROR") and c_at and (now - c_at) <= _RECENT_ERROR_WINDOW_SEC:
+            if st.startswith("ERROR") and st not in {"ERROR_PENDING_NOT_FILLED", "ERROR_NOT_IMPROVED"} and c_at and (now - c_at) <= _RECENT_ERROR_WINDOW_SEC:
                 recent_rejects += 1
 
         out["mt5_latency_ms"] = max_stale_ms
         out["stale_queue_count"] = stale_q
         out["recent_rejects"] = recent_rejects
+
+        expired_deriv_pend = sum(
+            1 for r in pending_rows if r["created_at"] and (now - float(r["created_at"])) > 5400.0
+        )
+        out["expired_pending_count"] = expired_deriv_pend
 
         if mt5_ts and (now - mt5_ts) <= MT5_TELEMETRY_STALE_SEC and "open_positions" in mt5_tel:
             old_triggered = [
@@ -431,6 +611,8 @@ class OrchestratorEngine:
             ]
             if old_triggered and mt5_open_pos == 0:
                 out["desync_reason"] = f"{len(old_triggered)} setup(s) TRIGGERED en pending_setups pero MT5 open_positions=0"
+        if expired_deriv_pend > 0 and not out["desync_reason"]:
+            out["desync_reason"] = f"{expired_deriv_pend} setup(s) PENDING expirado(s) (>90m) en pending_setups"
 
         if mt5_ts:
             out["feed_age_sec"] = round(max(0.0, now - mt5_ts), 1)
@@ -453,6 +635,7 @@ class OrchestratorEngine:
             "stale_queue_count": 0,
             "recent_rejects": 0,
             "desync_reason": None,
+            "expired_pending_count": 0,
             "feed_age_sec": None,
             "paused": False,
             "heartbeat_ts": None,
@@ -469,8 +652,10 @@ class OrchestratorEngine:
                     for r in conn.execute("SELECT key, value FROM system_flags").fetchall()
                 }
                 today_prefix = dt.datetime.now(tz=dt.timezone.utc).strftime("%Y-%m-%d")
+                trade_cols = {r["name"] for r in conn.execute("PRAGMA table_info(trades)").fetchall()}
+                sym_expr = "symbol" if "symbol" in trade_cols else "'XAUUSD' AS symbol"
                 trades = conn.execute(
-                    "SELECT id, status, pnl_usd, closed_at, created_at, placed_at FROM trades"
+                    f"SELECT id, {sym_expr}, status, pnl_usd, closed_at, created_at, placed_at FROM trades"
                 ).fetchall()
                 cmd_rows = conn.execute(
                     "SELECT id, status, error_msg, created_at FROM mt5_commands ORDER BY id DESC LIMIT 20"
@@ -490,19 +675,35 @@ class OrchestratorEngine:
         daily_realized = 0.0
         open_cnt = 0
         pend_cnt = 0
+        expired_gold_pend = 0
         latencies: list[float] = []
+        gold_sym_counts: dict[str, int] = {}
         for t in trades:
             st = (t["status"] or "").upper()
+            t_sym = str((t["symbol"] if "symbol" in t.keys() else None) or "XAUUSD").strip().upper() or "XAUUSD"
             if st in open_statuses:
                 open_cnt += 1
+                gold_sym_counts[t_sym] = gold_sym_counts.get(t_sym, 0) + 1
             elif st in pend_statuses:
                 pend_cnt += 1
+                if st in {"PENDING_PLACED", "PENDING", "PLACED", "QUEUED", "ARMED"}:
+                    gold_sym_counts[t_sym] = gold_sym_counts.get(t_sym, 0) + 1
+                p_ep = _parse_iso_epoch(t["placed_at"] or t["created_at"])
+                if p_ep and (now - p_ep) > 4500.0:
+                    expired_gold_pend += 1
+            elif st == "CANCEL_REQUIRED":
+                gold_sym_counts[t_sym] = gold_sym_counts.get(t_sym, 0) + 1
             if (st in closed_statuses or t["closed_at"]) and (t["closed_at"] or "").startswith(today_prefix):
                 daily_realized += float(t["pnl_usd"] or 0.0)
             c_ep = _parse_iso_epoch(t["created_at"])
             p_ep = _parse_iso_epoch(t["placed_at"])
             if c_ep and p_ep and p_ep >= c_ep:
                 latencies.append(round((p_ep - c_ep) * 1000.0, 1))
+        out["symbol_exposure_counts"] = gold_sym_counts
+
+        out["expired_pending_count"] = expired_gold_pend
+        if expired_gold_pend > 0:
+            out["desync_reason"] = f"{expired_gold_pend} orden(es) PENDING_PLACED expirada(s) (>75m) en gold_trades.db"
 
         recent_rejects = 0
         for c in cmd_rows:
@@ -517,11 +718,36 @@ class OrchestratorEngine:
         out["mt5_latency_ms"] = latencies[-1] if latencies else None
         out["recent_rejects"] = recent_rejects
 
-        log_path = BOT_CONFIGS["oro"].log_path
-        if log_path and log_path.is_file():
-            mtime = log_path.stat().st_mtime
-            out["heartbeat_ts"] = mtime
-            out["feed_age_sec"] = round(max(0.0, now - mtime), 1)
+        hb_row = self.store.get_heartbeats().get("gold") or {}
+        hb_meta = hb_row.get("meta") if isinstance(hb_row.get("meta"), dict) else {}
+        proc_hb_raw = hb_meta.get("process_heartbeat_ts") or hb_row.get("last_heartbeat_ts")
+        mt5_ts_raw = hb_meta.get("mt5_ts")
+        last_tick_raw = hb_meta.get("last_tick_ts")
+        last_candle_raw = hb_meta.get("last_candle_ts")
+
+        proc_hb_ts = float(proc_hb_raw) if proc_hb_raw else None
+        mt5_ts_val = float(mt5_ts_raw) if mt5_ts_raw else None
+        last_tick_ts = float(last_tick_raw) if last_tick_raw else None
+        last_candle_ts = float(last_candle_raw) if last_candle_raw else None
+
+        out["process_heartbeat_ts"] = proc_hb_ts
+        out["process_hb_age_sec"] = round(max(0.0, now - proc_hb_ts), 1) if proc_hb_ts else None
+        out["mt5_ts"] = mt5_ts_val
+        out["mt5_online"] = hb_meta.get("mt5_online")
+        out["last_tick_ts"] = last_tick_ts
+        out["last_candle_ts"] = last_candle_ts
+        # Keep active process heartbeat separate from log/candle mtime
+        out["heartbeat_ts"] = proc_hb_ts or mt5_ts_val
+
+        feed_candidates = [t for t in (last_tick_ts, last_candle_ts) if t is not None]
+        if feed_candidates:
+            out["feed_age_sec"] = round(max(0.0, now - max(feed_candidates)), 1)
+        elif mt5_ts_val is not None:
+            out["feed_age_sec"] = round(max(0.0, now - mt5_ts_val), 1)
+        else:
+            log_path = BOT_CONFIGS["oro"].log_path
+            if log_path and log_path.is_file():
+                out["feed_age_sec"] = round(max(0.0, now - log_path.stat().st_mtime), 1)
 
         return out
 
@@ -536,22 +762,27 @@ class OrchestratorEngine:
                 host = h_part
                 port = int(p_part)
 
+        timeout_sec = max(1.0, float(MT5_HEALTHCHECK_TIMEOUT_SEC))
         if port is not None:
             try:
-                _reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=1.5)
+                _reader, writer = await asyncio.wait_for(
+                    asyncio.open_connection(host, port),
+                    timeout=timeout_sec,
+                )
                 writer.close()
                 await writer.wait_closed()
                 return True, None
             except Exception as exc:
                 return False, f"TCP {host}:{port} unreachable ({exc})"
 
+        wait_sec = str(max(1, int(math.ceil(timeout_sec))))
         try:
             proc = await asyncio.create_subprocess_exec(
-                "ping", "-c", "1", "-W", "1", host,
+                "ping", "-c", "1", "-W", wait_sec, host,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
             )
-            await asyncio.wait_for(proc.communicate(), timeout=2.0)
+            await asyncio.wait_for(proc.communicate(), timeout=timeout_sec + 0.5)
             if proc.returncode == 0:
                 return True, None
             return False, f"Host Tailscale/Windows {host} no responde a ping"
@@ -651,15 +882,42 @@ class OrchestratorEngine:
         self,
         healths: dict[str, Any],
         probes: dict[str, dict[str, Any]],
+        cp: dict[str, Any],
+        manual_paused: dict[str, bool],
         _now: float,
         out: list[dict[str, str]],
     ) -> None:
-        gold_open = _is_gold_market_open()
+        global_state = str(cp.get("global_state") or "RUNNING").upper()
+        if global_state == "PAUSED":
+            return
+        now_dt = dt.datetime.fromtimestamp(_now, tz=dt.timezone.utc)
+        gold_open = _is_gold_market_open(now_dt)
+        gold_rollover = _is_gold_rollover_window(now_dt)
         for eng, p in probes.items():
             if healths[eng].active_state != "active":
                 continue
-            if eng == "gold" and not gold_open:
+            if not bool(cp.get(f"{eng}_enabled", 1)) or manual_paused.get(eng, False) or p.get("paused"):
                 continue
+            if eng == "gold":
+                if not gold_open:
+                    continue
+                proc_age = p.get("process_hb_age_sec")
+                process_alive = proc_age is None or proc_age <= FEED_STALE_SEC
+                if gold_rollover and process_alive:
+                    continue
+                if proc_age is not None and proc_age > FEED_STALE_SEC:
+                    out.append(
+                        {
+                            "fingerprint": f"FEED_STALE:{eng}",
+                            "engine": eng,
+                            "severity": "WARN",
+                            "code": "FEED_STALE",
+                            "title": f"Heartbeat de proceso estancado en {eng.upper()} ({int(proc_age)}s)",
+                            "root_cause": f"gold-bot activo en systemd pero sin heartbeat de proceso durante {int(proc_age)}s.",
+                            "suggested_action": "Revisar si gold-bot está bloqueado o esperando respuesta del bridge MT5.",
+                        }
+                    )
+                    continue
             age = p.get("feed_age_sec")
             if age is not None and age > FEED_STALE_SEC:
                 out.append(
@@ -687,27 +945,57 @@ class OrchestratorEngine:
         win_reason: str | None,
         now: float,
         detected: list[dict[str, str]],
+        *,
+        manual_paused: dict[str, bool] | None = None,
     ) -> None:
         global_state = str(cp.get("global_state") or "RUNNING").upper()
+        manual_map = manual_paused or {}
+        if global_state == "PAUSED":
+            # Smart silence: user paused manually before closing Windows/MT5.
+            self._mt5_stable_cycles = 0
+            self._mt5_fail_cycles = 0
+            self._mt5_stable_since_mono = None
+            return
+
         warn_ms = float(cp.get("mt5_latency_warn_ms") or 1200.0)
         crit_ms = float(cp.get("mt5_latency_crit_ms") or 5000.0)
 
         mt5_engines_active = [
-            eng for eng in ("btc", "deriv")
+            eng for eng in ("btc", "deriv", "gold")
             if healths[eng].active_state == "active"
+            and bool(cp.get(f"{eng}_enabled", 1))
+            and not manual_map.get(eng, False)
+            and not probes[eng].get("paused")
         ]
+        # If every MT5 engine is paused/disabled while global_state != MT5_OFFLINE, keep quiet
+        if not mt5_engines_active and global_state != "MT5_OFFLINE":
+            self._mt5_stable_cycles = 0
+            self._mt5_fail_cycles = 0
+            self._mt5_stable_since_mono = None
+            return
 
+        now_dt = dt.datetime.fromtimestamp(now, tz=dt.timezone.utc)
+        gold_market_active = _is_gold_market_open(now_dt) and not _is_gold_rollover_window(now_dt)
         stale_reasons: list[str] = []
         high_lat_ms: float | None = None
 
-        if not win_ok and win_reason:
+        if not win_ok and win_reason and (mt5_engines_active or global_state == "MT5_OFFLINE"):
             stale_reasons.append(win_reason)
 
-        for eng in mt5_engines_active:
+        check_engines = (
+            [eng for eng in ("btc", "deriv", "gold") if healths[eng].active_state == "active" and not manual_map.get(eng, False)]
+            if global_state == "MT5_OFFLINE"
+            else mt5_engines_active
+        )
+        for eng in check_engines:
             p = probes[eng]
             if eng == "deriv" and not p.get("mt5_auto", True):
                 continue
             mt5_ts = p.get("mt5_ts")
+            if eng == "gold":
+                # Only evaluate gold MT5 bridge freshness when gold has reported mt5_ts and market is active outside rollover
+                if mt5_ts is None or not gold_market_active:
+                    continue
             if mt5_ts is None or (now - mt5_ts) > MT5_TELEMETRY_STALE_SEC:
                 age = int(now - mt5_ts) if mt5_ts else -1
                 stale_reasons.append(f"{eng.upper()} sin telemetría MT5 ({age}s)")
@@ -731,10 +1019,23 @@ class OrchestratorEngine:
                 }
             )
 
-        bridge_degraded = bool(stale_reasons) and (bool(mt5_engines_active) or not win_ok)
+        now_mono = time.monotonic()
+        bridge_degraded = bool(stale_reasons) and (bool(check_engines) or not win_ok)
         if bridge_degraded:
+            self._mt5_fail_cycles += 1
             self._mt5_stable_cycles = 0
+            self._mt5_stable_since_mono = None
             reason_txt = "; ".join(stale_reasons)
+            fail_threshold = max(1, int(MT5_FAIL_THRESHOLD))
+            if global_state == "RUNNING" and self._mt5_fail_cycles < fail_threshold:
+                logger.warning(
+                    "Healthcheck MT5 degradado (%d/%d fallos consecutivos): %s",
+                    self._mt5_fail_cycles,
+                    fail_threshold,
+                    reason_txt,
+                )
+                return
+
             detected.append(
                 {
                     "fingerprint": "MT5_BRIDGE_OFFLINE:bridge",
@@ -766,32 +1067,54 @@ class OrchestratorEngine:
                     await self._apply_out_of_band_pause(eng, cancel_pending=False, close_all=False, stop_gold=False)
             return
 
-        # Reconnect / Auto-Heal when MT5_OFFLINE recovers cleanly for 3 consecutive cycles (6s)
+        # Connection healthy: reset consecutive failure counter
+        self._mt5_fail_cycles = 0
+
+        # Reconnect / Auto-Heal when MT5_OFFLINE recovers cleanly for >= MT5_STABLE_RESOLVE_SEC (default 20s)
+        # and respects minimum cooldown (default 120s) between auto-heal executions.
         if global_state == "MT5_OFFLINE":
+            if self._mt5_stable_since_mono is None:
+                self._mt5_stable_since_mono = now_mono
             self._mt5_stable_cycles += 1
-            if self._mt5_stable_cycles >= MT5_RECONNECT_CYCLES:
-                self._mt5_stable_cycles = 0
-                await self._run_reconcile_cleanup(issued_by="orchestrator:auto_heal")
-                self.store.update_control_plane(
-                    global_state="RUNNING",
-                    btc_enabled=1,
-                    gold_enabled=1,
-                    deriv_enabled=1,
-                    state_reason="Auto-Heal: MT5 estable 3 ciclos consecutivos tras reconciliación",
+            stable_elapsed = now_mono - self._mt5_stable_since_mono
+            if stable_elapsed < float(MT5_STABLE_RESOLVE_SEC):
+                return
+            if (
+                self._last_auto_heal_mono is not None
+                and (now_mono - self._last_auto_heal_mono) < float(MT5_AUTO_HEAL_COOLDOWN_SEC)
+            ):
+                return
+
+            self._mt5_stable_cycles = 0
+            self._mt5_stable_since_mono = None
+            self._last_auto_heal_mono = now_mono
+            self._reconcile_grace_until_mono = now_mono + _RECONCILE_GRACE_SEC
+            self._prev_global_state = "RUNNING"
+            await self._run_reconcile_cleanup(issued_by="orchestrator:auto_heal")
+            resumed_engines: list[str] = []
+            self.store.update_control_plane(
+                global_state="RUNNING",
+                btc_enabled=0 if manual_map.get("btc", False) else 1,
+                gold_enabled=0 if manual_map.get("gold", False) else 1,
+                deriv_enabled=0 if manual_map.get("deriv", False) else 1,
+                state_reason=f"Auto-Heal: MT5 estable {int(round(stable_elapsed))}s tras reconciliación",
+            )
+            for eng in ("btc", "gold", "deriv"):
+                if manual_map.get(eng, False):
+                    continue
+                resumed_engines.append(eng.upper())
+                await self._apply_out_of_band_resume(eng, start_gold_if_stopped=False)
+                self.store.enqueue_command(
+                    target_engine=eng,
+                    command="RESUME",
+                    payload={"auto_heal": True},
+                    issued_by="orchestrator:auto_heal",
+                    status="EXECUTED",
+                    result_msg="Restaurado tras auto-heal MT5",
                 )
-                for eng in ("btc", "gold", "deriv"):
-                    await self._apply_out_of_band_resume(eng, start_gold_if_stopped=False)
-                    self.store.enqueue_command(
-                        target_engine=eng,
-                        command="RESUME",
-                        payload={"auto_heal": True},
-                        issued_by="orchestrator:auto_heal",
-                        status="EXECUTED",
-                        result_msg="Restaurado tras auto-heal MT5",
-                    )
-                await self.telegram.send_message(
-                    "[AUTO-HEAL] Puente MT5 estable durante 6s. Órdenes huérfanas purgadas y estado restaurado a RUNNING."
-                )
+            await self.telegram.send_message(
+                f"[AUTO-HEAL] Puente MT5 estable durante {int(round(stable_elapsed))}s. Órdenes huérfanas purgadas y motores restaurados ({', '.join(resumed_engines) or 'ninguno'})."
+            )
 
     # ------------------------------------------------------------------
     # Drawdown Guard
@@ -1086,60 +1409,343 @@ class OrchestratorEngine:
 
         return notes
 
-    async def _run_reconcile_cleanup(self, issued_by: str) -> list[str]:
+    async def _pause_symbol_new_entries(self, engine: str, symbol: str, *, reason: str) -> None:
+        """Pause new entries for a symbol when DUPLICATE_EXPOSURE_GUARD triggers."""
+        norm = normalize_engine_name(engine)
+        sym = str(symbol or "").strip().upper()
+        if norm == "deriv":
+            def _exclude_deriv_symbol() -> bool:
+                db = BOT_CONFIGS["deriv"].db_path
+                if not db.exists():
+                    return False
+                conn = _open_bot_rw(db)
+                try:
+                    row = conn.execute(
+                        "SELECT value FROM bot_settings WHERE key = 'excluded_symbols'"
+                    ).fetchone()
+                    existing = {
+                        s.strip().upper()
+                        for s in str(row["value"] if row and row["value"] else "").split(",")
+                        if s.strip()
+                    }
+                    if sym in existing:
+                        return False
+                    existing.add(sym)
+                    cleaned = ",".join(sorted(existing))
+                    conn.execute(
+                        "INSERT INTO bot_settings (key, value) VALUES ('excluded_symbols', ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        (cleaned,),
+                    )
+                    conn.commit()
+                    return True
+                finally:
+                    conn.close()
+
+            try:
+                changed = await asyncio.to_thread(_exclude_deriv_symbol)
+                if changed:
+                    logger.critical("DUPLICATE_EXPOSURE_GUARD paused new entries for %s in DERIV (%s)", sym, reason)
+                    self.store.enqueue_command(
+                        target_engine="deriv",
+                        command="PAUSE_SYMBOL",
+                        payload={"symbol": sym, "reason": reason},
+                        issued_by="orchestrator:duplicate_exposure_guard",
+                        status="EXECUTED",
+                        result_msg=f"Símbolo {sym} excluido de nuevas entradas",
+                    )
+            except Exception as exc:
+                logger.warning("Failed to exclude symbol %s in deriv: %s", sym, exc)
+            return
+
+        if norm in {"gold", "btc"}:
+            cp = self.store.get_control_plane()
+            if bool(cp.get(f"{norm}_enabled", 1)):
+                self.store.set_engine_enabled(
+                    norm,
+                    False,
+                    state_reason=f"DUPLICATE_EXPOSURE_GUARD ({sym}): {reason}",
+                )
+                self.store.enqueue_command(
+                    target_engine=norm,
+                    command="PAUSE",
+                    payload={"symbol": sym, "reason": reason, "guard": "DUPLICATE_EXPOSURE_GUARD"},
+                    issued_by="orchestrator:duplicate_exposure_guard",
+                    status="EXECUTED",
+                    result_msg=f"Nuevas entradas pausadas para {sym} en {norm.upper()}",
+                )
+                logger.critical(
+                    "DUPLICATE_EXPOSURE_GUARD disabled new entries for %s (%s): %s",
+                    norm.upper(),
+                    sym,
+                    reason,
+                )
+
+    async def _audit_duplicate_exposure_guard(
+        self,
+        probes: dict[str, dict[str, Any]],
+        cp: dict[str, Any],
+        detected: list[dict[str, str]],
+    ) -> None:
+        """Audit whether any engine reports >1 active position/order in the same symbol."""
+        for eng in ("deriv", "gold", "btc"):
+            counts = probes.get(eng, {}).get("symbol_exposure_counts") or {}
+            if not isinstance(counts, dict):
+                continue
+            for sym, raw_cnt in counts.items():
+                cnt = int(raw_cnt or 0)
+                if cnt <= 1:
+                    continue
+                reason = f"{eng.upper()} reporta {cnt} posiciones/órdenes activas en {sym} (>1)"
+                detected.append(
+                    {
+                        "fingerprint": f"DUPLICATE_EXPOSURE_GUARD:{eng}:{sym}",
+                        "engine": eng,
+                        "severity": "CRITICAL",
+                        "code": "DUPLICATE_EXPOSURE_GUARD",
+                        "title": f"Exposición duplicada detectada en {eng.upper()} ({sym}: {cnt} activas)",
+                        "root_cause": reason,
+                        "suggested_action": f"Nuevas entradas pausadas en {sym}. Revisar MT5 y ejecutar /reconcile.",
+                    }
+                )
+                await self._pause_symbol_new_entries(eng, sym, reason=reason)
+
+    async def _auto_reconcile_desync(
+        self,
+        engine: str,
+        probe: dict[str, Any],
+        now: float,
+        *,
+        grace_active: bool = False,
+    ) -> bool:
+        """Auto-sync expired or missing pending orders with MT5 before escalating ORDER_DESYNC."""
+        norm = normalize_engine_name(engine)
+        notes: list[str] = []
+
+        def _sync_btc() -> None:
+            btc_db = BOT_CONFIGS["btc"].db_path
+            if not btc_db.exists():
+                return
+            conn = _open_bot_rw(btc_db)
+            try:
+                mt5_row = conn.execute(
+                    "SELECT value FROM runtime_settings WHERE key = 'mt5_telemetry_json'"
+                ).fetchone()
+                mt5_tel: dict[str, Any] = {}
+                if mt5_row and mt5_row["value"]:
+                    try:
+                        mt5_tel = json.loads(mt5_row["value"])
+                    except json.JSONDecodeError:
+                        mt5_tel = {}
+                mt5_ts = float(mt5_tel.get("ts") or 0.0)
+                mt5_fresh = mt5_ts > 0.0 and (now - mt5_ts) <= MT5_TELEMETRY_STALE_SEC
+                has_mt5_pend = bool(mt5_tel.get("has_pending"))
+
+                # Expire armed_orders whose TTL elapsed or that do not exist in MT5 when telemetry is fresh
+                armed_rows = conn.execute(
+                    "SELECT id, created_at, expires_at FROM armed_orders WHERE UPPER(COALESCE(status, '')) NOT IN ('CANCELLED', 'EXPIRED', 'FILLED')"
+                ).fetchall()
+                expired_ids: list[int] = []
+                for ar in armed_rows:
+                    exp_at = float(ar["expires_at"]) if ar["expires_at"] else None
+                    c_ep = float(ar["created_at"]) if ar["created_at"] else None
+                    if exp_at and now > exp_at:
+                        expired_ids.append(int(ar["id"]))
+                    elif not grace_active and mt5_fresh and not has_mt5_pend and (c_ep is None or (now - c_ep) > _DESYNC_GRACE_SEC):
+                        expired_ids.append(int(ar["id"]))
+                if expired_ids:
+                    placeholders = ",".join("?" for _ in expired_ids)
+                    conn.execute(
+                        f"UPDATE armed_orders SET status = 'EXPIRED' WHERE id IN ({placeholders})",
+                        expired_ids,
+                    )
+                    notes.append(f"btc_armed_expired={len(expired_ids)}")
+
+                cur_q = conn.execute(
+                    """
+                    UPDATE mt5_queue
+                    SET status = 'CANCELLED', updated_at = ?
+                    WHERE UPPER(COALESCE(status,'')) IN ('QUEUED', 'PENDING')
+                      AND (ticket IS NULL OR ticket = '' OR ticket = '0')
+                      AND created_at IS NOT NULL
+                      AND (? - created_at) > ?
+                    """,
+                    (now, now, _STALE_QUEUE_SEC),
+                )
+                if cur_q.rowcount:
+                    notes.append(f"btc_queue_purged={cur_q.rowcount}")
+                conn.commit()
+            finally:
+                conn.close()
+
+        def _sync_deriv() -> None:
+            deriv_db = BOT_CONFIGS["deriv"].db_path
+            if not deriv_db.exists():
+                return
+            conn = _open_bot_rw(deriv_db)
+            try:
+                now_int = int(now)
+                cur_pend = conn.execute(
+                    """
+                    UPDATE pending_setups
+                    SET status = 'EXPIRED', closed_at = ?
+                    WHERE UPPER(COALESCE(status,'')) = 'PENDING'
+                      AND created_at IS NOT NULL
+                      AND (? - created_at) > 5400
+                    """,
+                    (now_int, now_int),
+                )
+                if cur_pend.rowcount:
+                    notes.append(f"deriv_pending_expired={cur_pend.rowcount}")
+
+                mt5_row = conn.execute(
+                    "SELECT value FROM bot_settings WHERE key = 'mt5_telemetry_json'"
+                ).fetchone()
+                tel_ts_row = conn.execute(
+                    "SELECT value FROM bot_settings WHERE key = 'mt5_telemetry_updated_at'"
+                ).fetchone()
+                mt5_tel: dict[str, Any] = {}
+                if mt5_row and mt5_row["value"]:
+                    try:
+                        mt5_tel = json.loads(mt5_row["value"])
+                    except json.JSONDecodeError:
+                        mt5_tel = {}
+                mt5_ts = float(tel_ts_row["value"]) if tel_ts_row and tel_ts_row["value"] else 0.0
+                if not grace_active and mt5_ts > 0.0 and (now - mt5_ts) <= MT5_TELEMETRY_STALE_SEC and "open_positions" in mt5_tel:
+                    if int(mt5_tel.get("open_positions") or 0) == 0:
+                        cur_trig = conn.execute(
+                            """
+                            UPDATE pending_setups
+                            SET status = 'CLOSED', closed_at = ?
+                            WHERE UPPER(COALESCE(status,'')) = 'TRIGGERED'
+                              AND (created_at IS NULL OR (? - created_at) > ?)
+                            """,
+                            (now_int, now_int, int(_DESYNC_GRACE_SEC)),
+                        )
+                        if cur_trig.rowcount:
+                            notes.append(f"deriv_triggered_closed={cur_trig.rowcount}")
+                conn.commit()
+            finally:
+                conn.close()
+
+        def _sync_gold() -> None:
+            gold_db = BOT_CONFIGS["oro"].db_path
+            if not gold_db.exists():
+                return
+            conn = _open_bot_rw(gold_db)
+            try:
+                rows = conn.execute(
+                    "SELECT id, created_at, placed_at FROM trades WHERE UPPER(COALESCE(status,'')) IN ('SIGNAL_SENT', 'PENDING', 'PLACED', 'QUEUED', 'ARMED', 'PENDING_PLACED')"
+                ).fetchall()
+                to_expire: list[int] = []
+                for r in rows:
+                    p_ep = _parse_iso_epoch(r["placed_at"] or r["created_at"])
+                    if p_ep and (now - p_ep) > 4500.0:
+                        to_expire.append(int(r["id"]))
+                if to_expire:
+                    now_iso = dt.datetime.now(tz=dt.timezone.utc).isoformat()
+                    placeholders = ",".join("?" for _ in to_expire)
+                    conn.execute(
+                        f"UPDATE trades SET status = 'EXPIRED', closed_at = ?, updated_at = ?, cancel_reason = 'Auto-reconciliada por expiración (>75m)' WHERE id IN ({placeholders})",
+                        [now_iso, now_iso, *to_expire],
+                    )
+                    notes.append(f"gold_pending_expired={len(to_expire)}")
+                    conn.commit()
+            finally:
+                conn.close()
+
+        try:
+            if norm == "btc":
+                await asyncio.to_thread(_sync_btc)
+            elif norm == "deriv":
+                await asyncio.to_thread(_sync_deriv)
+            elif norm == "gold":
+                await asyncio.to_thread(_sync_gold)
+        except Exception as exc:
+            logger.warning("Auto-reconcile error on %s: %s", norm, exc)
+            return False
+
+        if notes:
+            logger.info("Auto-reconciled %s before escalating ORDER_DESYNC: %s", norm, ", ".join(notes))
+            self.store.enqueue_command(
+                target_engine=norm,
+                command="RECONCILE",
+                payload={"auto_desync_sync": notes},
+                issued_by="orchestrator:auto_reconcile",
+                status="EXECUTED",
+                result_msg=", ".join(notes),
+            )
+            return True
+        return False
+
+    async def _run_reconcile_cleanup(
+        self,
+        issued_by: str,
+        target_engine: str | None = None,
+    ) -> list[str]:
         """Purge stale/orphan queued orders across bots and enqueue RECONCILE commands."""
         notes: list[str] = []
         now = time.time()
+        engines = (
+            [normalize_engine_name(target_engine)]
+            if target_engine and target_engine != "all"
+            else ["btc", "gold", "deriv"]
+        )
+
+        for eng in engines:
+            await self._auto_reconcile_desync(eng, {}, now)
 
         def _cleanup_btc_and_deriv() -> None:
-            btc_db = BOT_CONFIGS["btc"].db_path
-            if btc_db.exists():
-                conn = _open_bot_rw(btc_db)
-                try:
-                    cur = conn.execute(
-                        """
-                        UPDATE mt5_queue
-                        SET status = 'CANCELLED', updated_at = ?
-                        WHERE UPPER(COALESCE(status,'')) IN ('QUEUED', 'PENDING')
-                          AND (ticket IS NULL OR ticket = '' OR ticket = '0')
-                          AND created_at IS NOT NULL
-                          AND (? - created_at) > ?
-                        """,
-                        (now, now, _STALE_QUEUE_SEC),
-                    )
-                    if cur.rowcount:
-                        notes.append(f"btc_purged={cur.rowcount}")
-                    conn.commit()
-                finally:
-                    conn.close()
+            if "btc" in engines:
+                btc_db = BOT_CONFIGS["btc"].db_path
+                if btc_db.exists():
+                    conn = _open_bot_rw(btc_db)
+                    try:
+                        cur = conn.execute(
+                            """
+                            UPDATE mt5_queue
+                            SET status = 'CANCELLED', updated_at = ?
+                            WHERE UPPER(COALESCE(status,'')) IN ('QUEUED', 'PENDING')
+                              AND (ticket IS NULL OR ticket = '' OR ticket = '0')
+                              AND created_at IS NOT NULL
+                              AND (? - created_at) > ?
+                            """,
+                            (now, now, _STALE_QUEUE_SEC),
+                        )
+                        if cur.rowcount:
+                            notes.append(f"btc_purged={cur.rowcount}")
+                        conn.commit()
+                    finally:
+                        conn.close()
 
-            deriv_db = BOT_CONFIGS["deriv"].db_path
-            if deriv_db.exists():
-                conn = _open_bot_rw(deriv_db)
-                try:
-                    cur = conn.execute(
-                        """
-                        UPDATE mt5_queue
-                        SET status = 'CANCELLED'
-                        WHERE UPPER(COALESCE(status,'')) IN ('QUEUED', 'PENDING')
-                          AND (ticket IS NULL OR ticket = '' OR ticket = '0')
-                          AND created_at IS NOT NULL
-                          AND (? - created_at) > ?
-                        """,
-                        (int(now), int(_STALE_QUEUE_SEC)),
-                    )
-                    if cur.rowcount:
-                        notes.append(f"deriv_purged={cur.rowcount}")
-                    conn.commit()
-                finally:
-                    conn.close()
+            if "deriv" in engines:
+                deriv_db = BOT_CONFIGS["deriv"].db_path
+                if deriv_db.exists():
+                    conn = _open_bot_rw(deriv_db)
+                    try:
+                        cur = conn.execute(
+                            """
+                            UPDATE mt5_queue
+                            SET status = 'CANCELLED'
+                            WHERE UPPER(COALESCE(status,'')) IN ('QUEUED', 'PENDING')
+                              AND (ticket IS NULL OR ticket = '' OR ticket = '0')
+                              AND created_at IS NOT NULL
+                              AND (? - created_at) > ?
+                            """,
+                            (int(now), int(_STALE_QUEUE_SEC)),
+                        )
+                        if cur.rowcount:
+                            notes.append(f"deriv_purged={cur.rowcount}")
+                        conn.commit()
+                    finally:
+                        conn.close()
 
         try:
             await asyncio.to_thread(_cleanup_btc_and_deriv)
         except Exception as exc:
             notes.append(f"cleanup_err:{exc}")
 
-        for eng in ("btc", "gold", "deriv"):
+        for eng in engines:
             self.store.enqueue_command(
                 target_engine=eng,
                 command="RECONCILE",
@@ -1181,12 +1787,20 @@ class OrchestratorEngine:
         global_state = str(cp.get("global_state") or "RUNNING").upper()
 
         if cmd == "PAUSE_ALL":
+            self._mt5_fail_cycles = 0
+            self._mt5_stable_cycles = 0
+            self._mt5_stable_since_mono = None
+            self.store.set_manual_paused(None, True)
             self.store.update_control_plane(
                 global_state="PAUSED",
                 btc_enabled=0,
                 gold_enabled=0,
                 deriv_enabled=0,
                 state_reason=f"Pausado manualmente por {issued_by}",
+            )
+            # Suppress offline/stale alerts during manual shutdown
+            self.store.resolve_anomalies_by_filter(
+                codes={"MT5_BRIDGE_OFFLINE", "MT5_LATENCY_HIGH", "FEED_STALE", "MT5_OFFLINE"}
             )
             notes: list[str] = []
             for eng in ("btc", "gold", "deriv"):
@@ -1203,12 +1817,24 @@ class OrchestratorEngine:
             return {"ok": True, "action": cmd, "message": f"3 motores pausados ({', '.join(notes)})"}
 
         if cmd == "RESUME_ALL":
-            if global_state == "KILL_SWITCH":
-                return {
-                    "ok": False,
-                    "action": cmd,
-                    "message": "KILL_SWITCH / CIRCUIT_BREAKER activo. Ejecuta RECONCILE primero para desbloquear.",
-                }
+            # One-step clean unlock: reconcile + clear transient anomalies + resume all engines
+            self._mt5_fail_cycles = 0
+            self._mt5_stable_cycles = 0
+            self._mt5_stable_since_mono = None
+            self.store.set_manual_paused(None, False)
+            rec_notes = await self._run_reconcile_cleanup(issued_by=issued_by)
+            transient_codes = {
+                "ORDER_DESYNC",
+                "BROKER_REJECT_LOOP",
+                "CIRCUIT_BREAKER",
+                "MT5_BRIDGE_OFFLINE",
+                "MT5_LATENCY_HIGH",
+                "FEED_STALE",
+                "MT5_OFFLINE",
+            }
+            cleared = self.store.resolve_anomalies_by_filter(codes=transient_codes)
+            cleared.extend(self.store.resolve_anomalies_by_filter(include_sources={"bot_event"}))
+
             self.store.update_control_plane(
                 global_state="RUNNING",
                 btc_enabled=1,
@@ -1226,13 +1852,31 @@ class OrchestratorEngine:
                     status="EXECUTED",
                     result_msg=f"RESUME_ALL por {issued_by}",
                 )
-            return {"ok": True, "action": cmd, "message": f"3 motores reanudados ({', '.join(notes)})"}
+            extra = f" | reconciliado({len(cleared)} anomalias limpiadas)" if (cleared or rec_notes) else ""
+            return {"ok": True, "action": cmd, "message": f"3 motores reanudados ({', '.join(notes)}){extra}"}
 
         if cmd == "PAUSE_ENGINE":
             if not target_engine:
                 return {"ok": False, "action": cmd, "message": "Falta target_engine (btc|gold|deriv)"}
             eng = normalize_engine_name(target_engine)
-            self.store.set_engine_enabled(eng, False, state_reason=f"{eng.upper()} pausado por {issued_by}")
+            self.store.set_manual_paused(eng, True)
+            updated_cp = self.store.set_engine_enabled(eng, False, state_reason=f"{eng.upper()} pausado por {issued_by}")
+            self.store.resolve_anomalies_by_filter(
+                engine=eng,
+                codes={"FEED_STALE", "MT5_OFFLINE"},
+            )
+            if (
+                not bool(updated_cp.get("btc_enabled"))
+                and not bool(updated_cp.get("gold_enabled"))
+                and not bool(updated_cp.get("deriv_enabled"))
+            ):
+                self.store.update_control_plane(
+                    global_state="PAUSED",
+                    state_reason=f"Todos los motores pausados ({eng.upper()} por {issued_by})",
+                )
+                self.store.resolve_anomalies_by_filter(
+                    codes={"MT5_BRIDGE_OFFLINE", "MT5_LATENCY_HIGH", "FEED_STALE"}
+                )
             self.store.enqueue_command(
                 target_engine=eng,
                 command="PAUSE",
@@ -1244,16 +1888,26 @@ class OrchestratorEngine:
             return {"ok": True, "action": cmd, "message": f"{eng.upper()} pausado ({', '.join(notes)})"}
 
         if cmd == "RESUME_ENGINE":
-            if global_state == "KILL_SWITCH":
-                return {
-                    "ok": False,
-                    "action": cmd,
-                    "message": "KILL_SWITCH / CIRCUIT_BREAKER activo. Ejecuta RECONCILE primero.",
-                }
             if not target_engine:
                 return {"ok": False, "action": cmd, "message": "Falta target_engine (btc|gold|deriv)"}
             eng = normalize_engine_name(target_engine)
-            if global_state in {"PAUSED", "SAFE_MODE"}:
+            self.store.set_manual_paused(eng, False)
+            rec_notes = await self._run_reconcile_cleanup(issued_by=issued_by, target_engine=eng)
+            transient_codes = {
+                "ORDER_DESYNC",
+                "BROKER_REJECT_LOOP",
+                "FEED_STALE",
+                "MT5_OFFLINE",
+            }
+            cleared = self.store.resolve_anomalies_by_filter(engine=eng, codes=transient_codes)
+            cleared.extend(self.store.resolve_anomalies_by_filter(engine=eng, include_sources={"bot_event"}))
+            if global_state in {"KILL_SWITCH", "MT5_OFFLINE"}:
+                cleared.extend(
+                    self.store.resolve_anomalies_by_filter(
+                        codes={"CIRCUIT_BREAKER", "MT5_BRIDGE_OFFLINE", "MT5_LATENCY_HIGH"}
+                    )
+                )
+            if global_state in {"PAUSED", "SAFE_MODE", "KILL_SWITCH", "MT5_OFFLINE"}:
                 self.store.update_control_plane(
                     global_state="RUNNING",
                     state_reason=f"Reanudado {eng.upper()} por {issued_by}",
@@ -1267,17 +1921,24 @@ class OrchestratorEngine:
                 status="EXECUTED",
                 result_msg=f"Reanudación granular por {issued_by}",
             )
-            return {"ok": True, "action": cmd, "message": f"{eng.upper()} reanudado ({', '.join(notes)})"}
+            extra = f" | reconciliado({len(cleared)} anomalias)" if (cleared or rec_notes) else ""
+            return {"ok": True, "action": cmd, "message": f"{eng.upper()} reanudado ({', '.join(notes)}){extra}"}
 
         if cmd == "RECONCILE":
             notes = await self._run_reconcile_cleanup(issued_by=issued_by)
-            # Resolve CIRCUIT_BREAKER anomaly & clear KILL_SWITCH lock -> PAUSED so operator can RESUME
-            cb_anom = self.store.resolve_anomaly("CIRCUIT_BREAKER:drawdown")
-            if cb_anom:
-                await self.telegram.notify_anomaly_event(cb_anom, "RESOLVED")
-            manual_cb = self.store.resolve_anomaly("CIRCUIT_BREAKER:manual")
-            if manual_cb:
-                await self.telegram.notify_anomaly_event(manual_cb, "RESOLVED")
+            cleanup_codes = {
+                "ORDER_DESYNC",
+                "BROKER_REJECT_LOOP",
+                "CIRCUIT_BREAKER",
+                "FEED_STALE",
+                "MT5_BRIDGE_OFFLINE",
+                "MT5_LATENCY_HIGH",
+                "MT5_OFFLINE",
+            }
+            resolved = self.store.resolve_anomalies_by_filter(codes=cleanup_codes)
+            resolved.extend(self.store.resolve_anomalies_by_filter(include_sources={"bot_event"}))
+            for res_anom in resolved:
+                await self.telegram.notify_anomaly_event(res_anom, "RESOLVED")
 
             if global_state == "KILL_SWITCH":
                 self.store.update_control_plane(
@@ -1287,7 +1948,10 @@ class OrchestratorEngine:
             return {
                 "ok": True,
                 "action": cmd,
-                "message": f"Reconciliación completada ({', '.join(notes) if notes else 'cola limpia'})",
+                "message": (
+                    f"Reconciliación completada ({', '.join(notes) if notes else 'cola limpia'}; "
+                    f"{len(resolved)} anomalía(s) resuelta(s))"
+                ),
             }
 
         if cmd == "CIRCUIT_BREAKER":

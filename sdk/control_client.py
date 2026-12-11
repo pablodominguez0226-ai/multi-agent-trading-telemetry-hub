@@ -7,12 +7,17 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import logging
 import os
 import sqlite3
 import threading
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any, Callable
+
+_LOGGER = logging.getLogger("sdk.control_client")
 
 DEFAULT_CONTROL_PLANE_DB = "/home/pablo/apps/trading-hub-3d/data/control_plane.db"
 
@@ -44,6 +49,7 @@ CREATE TABLE IF NOT EXISTS trading_control_plane (
     max_engine_dd_usd REAL NOT NULL,
     mt5_latency_warn_ms REAL DEFAULT 1200.0,
     mt5_latency_crit_ms REAL DEFAULT 5000.0,
+    manual_paused_json TEXT,
     state_reason TEXT,
     updated_at TEXT
 );
@@ -88,7 +94,9 @@ CREATE TABLE IF NOT EXISTS anomalies (
     active INTEGER DEFAULT 1,
     occurrences INTEGER DEFAULT 1,
     first_seen_at TEXT,
-    last_seen_at TEXT
+    last_seen_at TEXT,
+    source TEXT DEFAULT 'orchestrator',
+    pending_notify INTEGER DEFAULT 0
 );
 """
 
@@ -117,6 +125,15 @@ def init_control_plane_db(
     conn = sqlite3.connect(str(path), timeout=2.0)
     try:
         conn.executescript(SCHEMA_SQL)
+        for alter_sql in (
+            "ALTER TABLE trading_control_plane ADD COLUMN manual_paused_json TEXT",
+            "ALTER TABLE anomalies ADD COLUMN source TEXT DEFAULT 'orchestrator'",
+            "ALTER TABLE anomalies ADD COLUMN pending_notify INTEGER DEFAULT 0",
+        ):
+            try:
+                conn.execute(alter_sql)
+            except sqlite3.OperationalError:
+                pass
         now_iso = utc_now_iso()
         conn.execute(
             """
@@ -264,13 +281,33 @@ class ControlPlaneClient:
     ) -> list[dict[str, Any]]:
         """Write engine heartbeat metrics and ACK/EXECUTE pending control_commands."""
         now_ts = time.time()
-        now_iso = utc_now_iso()
         effective_pid = pid if pid is not None else os.getpid()
-        meta_json = json.dumps(meta, separators=(",", ":"), ensure_ascii=False) if meta else None
 
         processed: list[dict[str, Any]] = []
         conn = self._open_rw()
         try:
+            merged_meta: dict[str, Any] = {}
+            existing_hb = conn.execute(
+                "SELECT meta_json FROM engine_heartbeats WHERE engine = ?",
+                (self.engine_name,),
+            ).fetchone()
+            if existing_hb and existing_hb["meta_json"]:
+                try:
+                    parsed_existing = json.loads(existing_hb["meta_json"])
+                    if isinstance(parsed_existing, dict):
+                        merged_meta.update(parsed_existing)
+                except json.JSONDecodeError:
+                    pass
+            if meta:
+                for k, v in meta.items():
+                    if k == "mt5_ts" and v is None:
+                        continue
+                    merged_meta[k] = v
+            meta_json = (
+                json.dumps(merged_meta, separators=(",", ":"), ensure_ascii=False)
+                if merged_meta
+                else None
+            )
             conn.execute(
                 """
                 INSERT INTO engine_heartbeats (
@@ -360,3 +397,49 @@ class ControlPlaneClient:
             conn.close()
 
         return processed
+
+
+def report_orchestrator_event(
+    *,
+    engine: str,
+    code: str,
+    severity: str = "WARN",
+    title: str = "",
+    root_cause: str = "",
+    suggested_action: str = "",
+    fingerprint: str | None = None,
+    orchestrator_url: str | None = None,
+    timeout_sec: float = 1.5,
+) -> bool:
+    """Best-effort HTTP POST of a technical error/anomaly event to the Orchestrator (:8091)."""
+    base = (orchestrator_url or os.getenv("ORCHESTRATOR_API_URL", "http://127.0.0.1:8091")).rstrip("/")
+    url = f"{base}/api/orchestrator/events"
+    norm_eng = engine.strip().lower()
+    if norm_eng in _ENGINE_ALIASES:
+        norm_eng = _ENGINE_ALIASES[norm_eng]
+    payload = {
+        "engine": norm_eng,
+        "code": str(code or "BOT_ERROR").strip().upper(),
+        "severity": str(severity or "WARN").strip().upper(),
+        "title": str(title or code)[:200],
+        "root_cause": str(root_cause or title or code)[:600],
+        "suggested_action": str(suggested_action or "Revisar logs del servicio afectado.")[:400],
+    }
+    if fingerprint:
+        payload["fingerprint"] = str(fingerprint)
+    headers = {"Content-Type": "application/json"}
+    api_token = os.getenv("HUB_API_TOKEN", "").strip()
+    if api_token:
+        headers["X-API-Token"] = api_token
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=max(0.2, float(timeout_sec))) as resp:
+            return 200 <= getattr(resp, "status", 200) < 300
+    except Exception as exc:
+        _LOGGER.debug("No se pudo reportar evento al Orquestador (%s): %s", code, exc)
+        return False

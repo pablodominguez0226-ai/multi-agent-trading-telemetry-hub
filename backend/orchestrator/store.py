@@ -113,6 +113,53 @@ class ControlPlaneStore:
             finally:
                 conn.close()
 
+    def get_manual_paused(self) -> dict[str, bool]:
+        cp = self.get_control_plane()
+        raw = cp.get("manual_paused_json")
+        out = {"btc": False, "gold": False, "deriv": False}
+        if raw:
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    for eng in out:
+                        if eng in parsed:
+                            out[eng] = bool(parsed[eng])
+            except json.JSONDecodeError:
+                pass
+        return out
+
+    def set_manual_paused(self, engine: str | None, paused: bool) -> dict[str, bool]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT manual_paused_json FROM trading_control_plane WHERE id = 1"
+                ).fetchone()
+                state = {"btc": False, "gold": False, "deriv": False}
+                if row and row["manual_paused_json"]:
+                    try:
+                        parsed = json.loads(row["manual_paused_json"])
+                        if isinstance(parsed, dict):
+                            for eng in state:
+                                if eng in parsed:
+                                    state[eng] = bool(parsed[eng])
+                    except json.JSONDecodeError:
+                        pass
+                if engine is None:
+                    for eng in state:
+                        state[eng] = bool(paused)
+                else:
+                    norm = normalize_engine_name(engine)
+                    state[norm] = bool(paused)
+                conn.execute(
+                    "UPDATE trading_control_plane SET manual_paused_json = ?, updated_at = ? WHERE id = 1",
+                    (json.dumps(state, separators=(",", ":")), utc_now_iso()),
+                )
+                conn.commit()
+                return state
+            finally:
+                conn.close()
+
     def set_engine_enabled(self, engine: str, enabled: bool, state_reason: str | None = None) -> dict[str, Any]:
         norm = normalize_engine_name(engine)
         col = _ENGINE_COLS[norm]
@@ -146,12 +193,11 @@ class ControlPlaneStore:
         meta: dict[str, Any] | None = None,
     ) -> None:
         norm = normalize_engine_name(engine)
-        meta_json = json.dumps(meta, separators=(",", ":"), ensure_ascii=False) if meta else None
         hb_ts = float(last_heartbeat_ts) if last_heartbeat_ts is not None else time.time()
         with self._lock:
             conn = self._connect()
             try:
-                # Preserve bot SDK loop_latency_ms if orchestrator didn't measure one and SDK reported recently (<5s)
+                # Preserve bot SDK loop_latency_ms if orchestrator didn't measure one and SDK reported recently (<10s)
                 existing = conn.execute(
                     "SELECT last_heartbeat_ts, loop_latency_ms, meta_json FROM engine_heartbeats WHERE engine = ?",
                     (norm,),
@@ -165,6 +211,25 @@ class ControlPlaneStore:
                     and (time.time() - float(existing["last_heartbeat_ts"])) < 10.0
                 ):
                     effective_latency = float(existing["loop_latency_ms"])
+
+                merged_meta: dict[str, Any] = {}
+                if existing is not None and existing["meta_json"]:
+                    try:
+                        parsed_existing = json.loads(existing["meta_json"])
+                        if isinstance(parsed_existing, dict):
+                            merged_meta.update(parsed_existing)
+                    except json.JSONDecodeError:
+                        pass
+                if meta:
+                    for k, v in meta.items():
+                        if k == "mt5_ts" and v is None:
+                            continue
+                        merged_meta[k] = v
+                meta_json = (
+                    json.dumps(merged_meta, separators=(",", ":"), ensure_ascii=False)
+                    if merged_meta
+                    else None
+                )
 
                 conn.execute(
                     """
@@ -286,6 +351,8 @@ class ControlPlaneStore:
         title: str,
         root_cause: str,
         suggested_action: str,
+        source: str = "orchestrator",
+        pending_notify: bool = False,
     ) -> tuple[dict[str, Any], str | None]:
         """Insert or update an active anomaly. Returns (row_dict, 'NEW' | 'ESCALATED' | None)."""
         sev = severity.upper()
@@ -300,12 +367,14 @@ class ControlPlaneStore:
                 ).fetchone()
 
                 if existing is None:
+                    event_type = "NEW"
                     conn.execute(
                         """
                         INSERT INTO anomalies (
                             fingerprint, engine, severity, code, title, root_cause,
-                            suggested_action, active, occurrences, first_seen_at, last_seen_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?)
+                            suggested_action, active, occurrences, first_seen_at, last_seen_at,
+                            source, pending_notify
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?, ?, ?)
                         """,
                         (
                             fingerprint,
@@ -317,9 +386,10 @@ class ControlPlaneStore:
                             suggested_action[:400],
                             now_iso,
                             now_iso,
+                            source,
+                            1 if pending_notify else 0,
                         ),
                     )
-                    event_type = "NEW"
                 else:
                     was_active = int(existing["active"] or 0) == 1
                     old_sev = str(existing["severity"] or "INFO").upper()
@@ -328,6 +398,7 @@ class ControlPlaneStore:
                     elif _SEVERITY_RANK.get(sev, 1) > _SEVERITY_RANK.get(old_sev, 1):
                         event_type = "ESCALATED"
 
+                    mark_notify = 1 if (pending_notify and event_type in {"NEW", "ESCALATED"}) else int(existing["pending_notify"] or 0)
                     conn.execute(
                         """
                         UPDATE anomalies
@@ -336,7 +407,9 @@ class ControlPlaneStore:
                             active = 1,
                             occurrences = occurrences + 1,
                             first_seen_at = CASE WHEN active = 0 THEN ? ELSE first_seen_at END,
-                            last_seen_at = ?
+                            last_seen_at = ?,
+                            source = ?,
+                            pending_notify = ?
                         WHERE fingerprint = ?
                         """,
                         (
@@ -348,6 +421,8 @@ class ControlPlaneStore:
                             suggested_action[:400],
                             now_iso,
                             now_iso,
+                            source,
+                            mark_notify,
                             fingerprint,
                         ),
                     )
@@ -357,6 +432,66 @@ class ControlPlaneStore:
                     "SELECT * FROM anomalies WHERE fingerprint = ?", (fingerprint,)
                 ).fetchone()
                 return (dict(row) if row else {}, event_type)
+            finally:
+                conn.close()
+
+    def pop_pending_notify_anomalies(self) -> list[dict[str, Any]]:
+        """Atomically fetch and clear active anomalies flagged with pending_notify=1."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT * FROM anomalies WHERE active = 1 AND COALESCE(pending_notify, 0) = 1 ORDER BY id ASC"
+                ).fetchall()
+                if rows:
+                    ids = [int(r["id"]) for r in rows]
+                    placeholders = ",".join("?" for _ in ids)
+                    conn.execute(
+                        f"UPDATE anomalies SET pending_notify = 0 WHERE id IN ({placeholders})",
+                        ids,
+                    )
+                    conn.commit()
+                return [dict(r) for r in rows]
+            finally:
+                conn.close()
+
+    def resolve_anomalies_by_filter(
+        self,
+        *,
+        engine: str | None = None,
+        codes: set[str] | None = None,
+        include_sources: set[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Resolve active anomalies matching optional engine/codes/source filters."""
+        now_iso = utc_now_iso()
+        norm_eng = normalize_engine_name(engine) if (engine and engine not in {"all", "bridge"}) else engine
+        resolved: list[dict[str, Any]] = []
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute("SELECT * FROM anomalies WHERE active = 1").fetchall()
+                for r in rows:
+                    r_eng = str(r["engine"] or "").lower()
+                    r_code = str(r["code"] or "").upper()
+                    r_src = str(r["source"] or "orchestrator").lower()
+                    if norm_eng is not None and r_eng != norm_eng:
+                        continue
+                    if codes is not None and r_code not in codes:
+                        continue
+                    if include_sources is not None and r_src not in include_sources:
+                        continue
+                    conn.execute(
+                        "UPDATE anomalies SET active = 0, pending_notify = 0, last_seen_at = ? WHERE id = ?",
+                        (now_iso, r["id"]),
+                    )
+                    d = dict(r)
+                    d["active"] = 0
+                    d["pending_notify"] = 0
+                    d["last_seen_at"] = now_iso
+                    resolved.append(d)
+                if resolved:
+                    conn.commit()
+                return resolved
             finally:
                 conn.close()
 
@@ -389,9 +524,11 @@ class ControlPlaneStore:
         self,
         active_fingerprints: set[str],
         preserve_codes: set[str] | None = None,
+        bot_event_ttl_sec: float = 300.0,
     ) -> list[dict[str, Any]]:
         preserve = preserve_codes or set()
         now_iso = utc_now_iso()
+        now_ep = time.time()
         resolved: list[dict[str, Any]] = []
         with self._lock:
             conn = self._connect()
@@ -400,14 +537,28 @@ class ControlPlaneStore:
                 for r in rows:
                     fp = str(r["fingerprint"] or "")
                     code = str(r["code"] or "")
+                    source = str(r["source"] or "orchestrator")
                     if fp in active_fingerprints or code in preserve:
                         continue
+                    if source == "bot_event":
+                        last_seen_raw = r["last_seen_at"]
+                        if last_seen_raw:
+                            try:
+                                import datetime as _dt
+                                age = now_ep - _dt.datetime.fromisoformat(
+                                    str(last_seen_raw).replace("Z", "+00:00")
+                                ).timestamp()
+                                if age < bot_event_ttl_sec:
+                                    continue
+                            except ValueError:
+                                pass
                     conn.execute(
-                        "UPDATE anomalies SET active = 0, last_seen_at = ? WHERE id = ?",
+                        "UPDATE anomalies SET active = 0, pending_notify = 0, last_seen_at = ? WHERE id = ?",
                         (now_iso, r["id"]),
                     )
                     d = dict(r)
                     d["active"] = 0
+                    d["pending_notify"] = 0
                     d["last_seen_at"] = now_iso
                     resolved.append(d)
                 if resolved:
